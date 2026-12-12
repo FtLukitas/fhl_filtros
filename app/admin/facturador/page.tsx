@@ -1,9 +1,9 @@
 'use client';
 
-import { useState, useCallback, useEffect, Suspense } from 'react';
+import { useState, useCallback, useEffect, useRef, Suspense } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
-import Link from 'next/link';
 import { supabase } from '../../../lib/supabase';
+import { fetchAllRows } from '../../../lib/supabase-pagination';
 import { generarPDF, obtenerPDFBlobUrl, obtenerEstadoCuentaCliente } from '../../../lib/generarPDF';
 import { formatearCodigo } from '../../../lib/codigos';
 import type {
@@ -12,8 +12,8 @@ import type {
   Filtro,
   ListaPrecio,
   ItemListaPrecio,
-  Pedido,
 } from '../../../lib/types';
+import { useConfirmDialog } from '../../components/ConfirmDialog';
 import SelectorCliente from './components/SelectorCliente';
 import SelectorListaPrecio from './components/SelectorListaPrecio';
 import BuscadorFiltroAutocompletar from './components/BuscadorFiltroAutocompletar';
@@ -30,11 +30,21 @@ interface BorradorLocal {
   guardadoAt: string;
 }
 
+function obtenerMensajeError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'object' && err !== null && 'message' in err) {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === 'string' && msg.trim()) return msg;
+  }
+  return fallback;
+}
+
 function FacturadorContenido() {
   const searchParams = useSearchParams();
   const router = useRouter();
 
   const pedidoIdAEditar = searchParams.get('pedidoId') || searchParams.get('editar');
+  const clienteIdInicial = searchParams.get('clienteId');
   const modoEdicion = Boolean(pedidoIdAEditar);
 
   // --- Estado principal ---
@@ -56,10 +66,12 @@ function FacturadorContenido() {
   const [numeroPresupuesto, setNumeroPresupuesto] = useState('');
   const [validezDias, setValidezDias] = useState<number>(30);
   const [fechaCreacionEdicion, setFechaCreacionEdicion] = useState<string | null>(null);
-  const [generando, setGenerando] = useState(false);
   const [guardandoPedido, setGuardandoPedido] = useState(false);
   const [cargandoEdicion, setCargandoEdicion] = useState(modoEdicion);
   const [mensaje, setMensaje] = useState<{ tipo: 'ok' | 'error'; texto: string } | null>(null);
+  const { confirmar, dialogo } = useConfirmDialog();
+  const skipNextListFetchRef = useRef<string | null>(null);
+  const listaAplicadaClienteRef = useRef<string | null>(null);
 
   // --- Sistema de Autoguardado & Borrador ---
   const storageKey = modoEdicion
@@ -77,7 +89,11 @@ function FacturadorContenido() {
   const [esMobile, setEsMobile] = useState(false);
 
   useEffect(() => {
-    setEsMobile(/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent));
+    const mq = window.matchMedia('(max-width: 767px)');
+    const actualizar = () => setEsMobile(mq.matches);
+    actualizar();
+    mq.addEventListener('change', actualizar);
+    return () => mq.removeEventListener('change', actualizar);
   }, []);
 
   // Limpiar URL de blob al desmontar/cambiar para evitar fugas de memoria
@@ -89,16 +105,7 @@ function FacturadorContenido() {
     };
   }, [previewUrl]);
 
-  // Limpiar previsualización si no hay cliente o ítems
-  useEffect(() => {
-    if (!cliente || items.length === 0) {
-      setMostrarPreview(false);
-      setPreviewUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
-    }
-  }, [cliente, items]);
+  const previewVisibleUrl = cliente && items.length > 0 ? previewUrl : null;
 
   // Generar/Actualizar la previsualización del PDF
   const actualizarPrevisualizacion = useCallback(async () => {
@@ -125,10 +132,20 @@ function FacturadorContenido() {
       setMostrarPreview(true);
     } catch (err) {
       console.error('Error al generar vista previa:', err);
+      setMensaje({ tipo: 'error', texto: 'No se pudo generar la vista previa del PDF.' });
     } finally {
       setCargandoPreview(false);
     }
-  }, [cliente, items, observaciones, numeroPresupuesto, validezDias]);
+  }, [
+    cliente,
+    items,
+    observaciones,
+    numeroPresupuesto,
+    validezDias,
+    modoEdicion,
+    pedidoIdAEditar,
+    fechaCreacionEdicion,
+  ]);
 
   // Actualizar previsualización automáticamente si ya está visible y cambian los datos
   useEffect(() => {
@@ -151,65 +168,91 @@ function FacturadorContenido() {
         .eq('eliminado', false)
         .order('es_predeterminada', { ascending: false });
 
+      if (resListas.error) throw resListas.error;
       if (resListas.data && resListas.data.length > 0) {
         const listas = resListas.data as ListaPrecio[];
         setListasPrecios(listas);
         
         // Seleccionar por defecto la predeterminada o la primera
         const defaultList = listas.find((l) => l.es_predeterminada) || listas[0];
-        setListaSeleccionada(defaultList);
+        setListaSeleccionada((prev) => prev || defaultList);
       }
     } catch (err) {
       console.error('Error al cargar listas de precios:', err);
+      setMensaje({ tipo: 'error', texto: 'No se pudieron cargar las listas de precios.' });
     } finally {
       setCargandoListas(false);
     }
   }, []);
 
   useEffect(() => {
-    cargarListasPrecios();
+    let cancelado = false;
+    Promise.resolve().then(() => {
+      if (!cancelado) void cargarListasPrecios();
+    });
+    return () => {
+      cancelado = true;
+    };
   }, [cargarListasPrecios]);
 
-  // Cargar precios base de todo el catálogo para cálculo de listas porcentuales
+  // Cargar precios base de todo el catálogo para cálculo de listas porcentuales (paginado completo)
   useEffect(() => {
-    supabase
-      .from('Tabla A')
-      .select('codigo_fhl, precio')
-      .or('eliminado.is.null,eliminado.eq.false')
-      .then(({ data }) => {
-        if (data) {
-          const map = new Map<string, number>();
-          data.forEach((row: any) => {
-            if (row.codigo_fhl && typeof row.precio === 'number') {
-              map.set(row.codigo_fhl.trim().toUpperCase(), row.precio);
-            }
-          });
-          setPreciosBaseFiltros((prev) => {
-            const next = new Map(prev);
-            map.forEach((v, k) => next.set(k, v));
-            return next;
-          });
-        }
+    let activo = true;
+    fetchAllRows<{ codigo_fhl: string | null; precio: number | null }>('Tabla A', {
+      select: 'codigo_fhl, precio',
+      orderBy: 'id',
+      applyFilter: (q) => q.or('eliminado.is.null,eliminado.eq.false'),
+    })
+      .then((data) => {
+        if (!activo) return;
+        const map = new Map<string, number>();
+        data.forEach((row) => {
+          if (row.codigo_fhl && typeof row.precio === 'number') {
+            map.set(row.codigo_fhl.trim().toUpperCase(), row.precio);
+          }
+        });
+        setPreciosBaseFiltros((prev) => {
+          const next = new Map(prev);
+          map.forEach((v, k) => next.set(k, v));
+          return next;
+        });
+      })
+      .catch((err) => {
+        console.error('Error cargando precios base de Tabla A:', err);
       });
+    return () => {
+      activo = false;
+    };
   }, []);
 
   // Cargar precios específicos de la lista seleccionada si tiene
   useEffect(() => {
     if (!listaSeleccionada) return;
+    if (skipNextListFetchRef.current === listaSeleccionada.id) {
+      skipNextListFetchRef.current = null;
+      return;
+    }
 
-    supabase
-      .from('items_lista_precio')
-      .select('*')
-      .eq('lista_id', listaSeleccionada.id)
-      .then(({ data }) => {
+    let activo = true;
+    fetchAllRows<ItemListaPrecio>('items_lista_precio', {
+      orderBy: 'id',
+      applyFilter: (q) => q.eq('lista_id', listaSeleccionada.id),
+    })
+      .then((data) => {
+        if (!activo) return;
         const map = new Map<string, number>();
-        if (data) {
-          (data as ItemListaPrecio[]).forEach((it) => {
-            map.set(it.codigo_fhl.toUpperCase(), Number(it.precio));
-          });
-        }
+        data.forEach((it) => {
+          map.set(it.codigo_fhl.toUpperCase(), Number(it.precio));
+        });
         setItemsListaEspecíficos(map);
+      })
+      .catch((err) => {
+        console.error('Error cargando ítems de lista de precios:', err);
       });
+
+    return () => {
+      activo = false;
+    };
   }, [listaSeleccionada]);
 
   // Función pura para calcular el precio unitario según lista activa y cliente
@@ -255,39 +298,48 @@ function FacturadorContenido() {
   );
 
   // Cargar precios del cliente seleccionado
-  const cargarPrecios = async (clienteId: string) => {
-    const { data } = await supabase
+  const cargarPrecios = async (clienteId: string): Promise<Map<string, number>> => {
+    const { data, error } = await supabase
       .from('precios_cliente')
       .select('*')
       .eq('cliente_id', clienteId);
 
     const mapa = new Map<string, number>();
-    if (data) {
+    if (error) {
+      console.error('Error al cargar precios del cliente:', error);
+    } else if (data) {
       (data as PrecioCliente[]).forEach((p) => {
         mapa.set(p.codigo_fhl.toUpperCase(), p.precio);
       });
     }
     setPreciosCliente(mapa);
+    return mapa;
   };
 
   // Cambiar lista de precios y recalcular automáticamente los ítems en la tabla
   const handleCambiarListaPrecio = useCallback(
     async (nuevaLista: ListaPrecio, mapaPreciosClienteOverride?: Map<string, number>) => {
+      skipNextListFetchRef.current = nuevaLista.id;
       setListaSeleccionada(nuevaLista);
       const cliPrecios = mapaPreciosClienteOverride ?? preciosCliente;
 
-      // Cargar items de la nueva lista
-      const { data: dbItems } = await supabase
-        .from('items_lista_precio')
-        .select('*')
-        .eq('lista_id', nuevaLista.id);
+      // Cargar items de la nueva lista (paginado completo)
+      let dbItems: ItemListaPrecio[] = [];
+      try {
+        dbItems = await fetchAllRows<ItemListaPrecio>('items_lista_precio', {
+          orderBy: 'id',
+          applyFilter: (q) => q.eq('lista_id', nuevaLista.id),
+        });
+      } catch (err) {
+        console.error('Error al cargar ítems de la lista:', err);
+        setMensaje({ tipo: 'error', texto: `No se pudieron cargar los precios de "${nuevaLista.nombre}".` });
+        return;
+      }
 
       const nuevoMap = new Map<string, number>();
-      if (dbItems) {
-        (dbItems as ItemListaPrecio[]).forEach((it) => {
-          nuevoMap.set(it.codigo_fhl.toUpperCase(), Number(it.precio));
-        });
-      }
+      dbItems.forEach((it) => {
+        nuevoMap.set(it.codigo_fhl.toUpperCase(), Number(it.precio));
+      });
       setItemsListaEspecíficos(nuevoMap);
 
       // Recalcular precios de los ítems existentes
@@ -334,6 +386,19 @@ function FacturadorContenido() {
     let activo = true;
 
     async function inicializar() {
+      // Verificar borrador local para esta ruta (creación o edición)
+      try {
+        const rawDraft = localStorage.getItem(storageKey);
+        if (rawDraft && activo) {
+          const parsed = JSON.parse(rawDraft) as BorradorLocal;
+          if (parsed && (parsed.items?.length > 0 || parsed.cliente)) {
+            setBorradorPendiente(parsed);
+          }
+        }
+      } catch (e) {
+        console.warn('Error al leer borrador local:', e);
+      }
+
       // Caso 1: Modo Edición de un Pedido existente
       if (pedidoIdAEditar) {
         setCargandoEdicion(true);
@@ -346,14 +411,16 @@ function FacturadorContenido() {
 
           if (errPed || !pedData) {
             console.error('Error al cargar pedido para edición:', errPed);
-            setMensaje({ tipo: 'error', texto: 'No se pudo cargar el pedido solicitado.' });
+            if (activo) {
+              setMensaje({ tipo: 'error', texto: 'No se pudo cargar el pedido solicitado.' });
+            }
             return;
           }
 
           if (activo) {
             if (pedData.cliente) {
               setCliente(pedData.cliente as Cliente);
-              cargarPrecios(pedData.cliente.id);
+              await cargarPrecios(pedData.cliente.id);
             }
             setObservaciones(pedData.observaciones || '');
             setNumeroPresupuesto(formatearCodigo(pedData.numero_secuencial, pedData.created_at));
@@ -361,7 +428,7 @@ function FacturadorContenido() {
 
             if (pedData.items && pedData.items.length > 0) {
               setItems(
-                pedData.items.map((it: any, idx: number) => ({
+                pedData.items.map((it: { id?: string; codigo_fhl: string; cantidad?: number; precio_unitario?: number }, idx: number) => ({
                   id: `db-${it.id || idx}`,
                   codigo_fhl: it.codigo_fhl,
                   cantidad: Number(it.cantidad || 1),
@@ -382,42 +449,29 @@ function FacturadorContenido() {
       }
 
       // Caso 2: Carga desde query param clienteId
-      const cid = searchParams.get('clienteId');
-      if (cid && !cliente) {
-        supabase
+      if (clienteIdInicial) {
+        const { data, error: errCli } = await supabase
           .from('clientes')
           .select('*')
-          .eq('id', cid)
-          .single()
-          .then(({ data }) => {
-            if (data && activo) {
-              const cl = data as Cliente;
-              setCliente(cl);
-              cargarPrecios(cl.id);
-              obtenerEstadoCuentaCliente(cl.id).then((estado) => {
-                const credito = estado.saldoNeto > 0 ? estado.saldoNeto : 0;
-                setSaldoAFavorCliente(credito);
-                setCobrarConSaldoAFavor(credito > 0);
-              }).catch(console.error);
+          .eq('id', clienteIdInicial)
+          .single();
 
-              if (cl.lista_precio_id && listasPrecios.length > 0) {
-                const asignada = listasPrecios.find((l) => l.id === cl.lista_precio_id);
-                if (asignada) handleCambiarListaPrecio(asignada);
-              }
-            }
-          });
-      } else {
-        // Caso 3: Verificar si hay un borrador previo guardado en localStorage
-        try {
-          const rawDraft = localStorage.getItem('fhl_borrador_nuevo_pedido');
-          if (rawDraft) {
-            const parsed = JSON.parse(rawDraft) as BorradorLocal;
-            if (parsed && (parsed.items?.length > 0 || parsed.cliente)) {
-              setBorradorPendiente(parsed);
-            }
-          }
-        } catch (e) {
-          console.warn('Error al leer borrador local:', e);
+        if (!activo) return;
+        if (errCli) {
+          console.error('Error cargando cliente inicial:', errCli);
+          setMensaje({ tipo: 'error', texto: 'No se pudo cargar el cliente indicado en la URL.' });
+        } else if (data) {
+          const cl = data as Cliente;
+          setCliente(cl);
+          await cargarPrecios(cl.id);
+          obtenerEstadoCuentaCliente(cl.id)
+            .then((estado) => {
+              if (!activo) return;
+              const credito = estado.saldoNeto > 0 ? estado.saldoNeto : 0;
+              setSaldoAFavorCliente(credito);
+              setCobrarConSaldoAFavor(credito > 0);
+            })
+            .catch(console.error);
         }
       }
 
@@ -431,7 +485,27 @@ function FacturadorContenido() {
     return () => {
       activo = false;
     };
-  }, [pedidoIdAEditar, searchParams]);
+  }, [pedidoIdAEditar, clienteIdInicial, storageKey]);
+
+  // Aplicar lista asignada al cliente inicializado vía ?clienteId= una vez que listasPrecios termina de cargar
+  useEffect(() => {
+    if (modoEdicion || !cliente?.lista_precio_id || listasPrecios.length === 0) return;
+    if (listaAplicadaClienteRef.current === cliente.id) return;
+
+    const asignada = listasPrecios.find((l) => l.id === cliente.lista_precio_id);
+    listaAplicadaClienteRef.current = cliente.id;
+    if (asignada && listaSeleccionada?.id !== asignada.id) {
+      let cancelado = false;
+      Promise.resolve().then(() => {
+        if (!cancelado) {
+          void handleCambiarListaPrecio(asignada, preciosCliente);
+        }
+      });
+      return () => {
+        cancelado = true;
+      };
+    }
+  }, [modoEdicion, cliente, listasPrecios, listaSeleccionada?.id, handleCambiarListaPrecio, preciosCliente]);
 
   // --- Autoguardado Reactivo en LocalStorage ---
   useEffect(() => {
@@ -480,11 +554,12 @@ function FacturadorContenido() {
   ]);
 
   // Restaurar borrador guardado
-  const handleRestaurarBorrador = () => {
+  const handleRestaurarBorrador = async () => {
     if (!borradorPendiente) return;
+    let mapaCli = preciosCliente;
     if (borradorPendiente.cliente) {
       setCliente(borradorPendiente.cliente);
-      cargarPrecios(borradorPendiente.cliente.id);
+      mapaCli = await cargarPrecios(borradorPendiente.cliente.id);
       obtenerEstadoCuentaCliente(borradorPendiente.cliente.id).then((estado) => {
         const credito = estado.saldoNeto > 0 ? estado.saldoNeto : 0;
         setSaldoAFavorCliente(credito);
@@ -494,14 +569,23 @@ function FacturadorContenido() {
     if (borradorPendiente.items) {
       setItems(borradorPendiente.items);
     }
-    if (borradorPendiente.observaciones) {
+    if (typeof borradorPendiente.observaciones === 'string') {
       setObservaciones(borradorPendiente.observaciones);
     }
-    if (borradorPendiente.numeroPresupuesto) {
+    if (typeof borradorPendiente.numeroPresupuesto === 'string') {
       setNumeroPresupuesto(borradorPendiente.numeroPresupuesto);
     }
     if (borradorPendiente.validezDias) {
       setValidezDias(borradorPendiente.validezDias);
+    }
+    if (typeof borradorPendiente.usarPreciosCliente === 'boolean') {
+      setUsarPreciosCliente(borradorPendiente.usarPreciosCliente);
+    }
+    if (borradorPendiente.listaSeleccionadaId && listasPrecios.length > 0) {
+      const lista = listasPrecios.find((l) => l.id === borradorPendiente.listaSeleccionadaId);
+      if (lista) {
+        await handleCambiarListaPrecio(lista, mapaCli);
+      }
     }
     setBorradorPendiente(null);
     setMensaje({ tipo: 'ok', texto: 'Borrador restaurado correctamente.' });
@@ -511,7 +595,7 @@ function FacturadorContenido() {
   // Descartar borrador
   const handleDescartarBorrador = () => {
     try {
-      localStorage.removeItem('fhl_borrador_nuevo_pedido');
+      localStorage.removeItem(storageKey);
     } catch (e) {
       console.warn(e);
     }
@@ -523,11 +607,15 @@ function FacturadorContenido() {
     async (c: Cliente | null) => {
       setCliente(c);
       if (c) {
+        listaAplicadaClienteRef.current = c.id;
         // Cargar precios directos del cliente para evitar stale closure
-        const { data: dbPrecios } = await supabase
+        const { data: dbPrecios, error: errPreciosCli } = await supabase
           .from('precios_cliente')
           .select('*')
           .eq('cliente_id', c.id);
+        if (errPreciosCli) {
+          console.error('Error cargando precios del cliente:', errPreciosCli);
+        }
 
         const mapaCli = new Map<string, number>();
         if (dbPrecios) {
@@ -693,7 +781,11 @@ function FacturadorContenido() {
         if (errUpdatePed) throw errUpdatePed;
 
         // Reemplazar ítems del pedido
-        await supabase.from('items_pedido').delete().eq('pedido_id', pedidoIdAEditar);
+        const { error: errDelItems } = await supabase
+          .from('items_pedido')
+          .delete()
+          .eq('pedido_id', pedidoIdAEditar);
+        if (errDelItems) throw errDelItems;
 
         const itemsPedidoDb = items.map((it) => ({
           pedido_id: pedidoIdAEditar,
@@ -701,7 +793,8 @@ function FacturadorContenido() {
           cantidad: it.cantidad,
           precio_unitario: it.precioUnitario,
         }));
-        await supabase.from('items_pedido').insert(itemsPedidoDb);
+        const { error: errInsItems } = await supabase.from('items_pedido').insert(itemsPedidoDb);
+        if (errInsItems) throw errInsItems;
 
         // Limpiar borrador local
         try {
@@ -741,7 +834,7 @@ function FacturadorContenido() {
           .select()
           .single();
 
-        if (errPed || !nuevoPedido) throw errPed;
+        if (errPed || !nuevoPedido) throw errPed || new Error('No se pudo crear el pedido.');
 
         const itemsPedidoDb = items.map((it) => ({
           pedido_id: nuevoPedido.id,
@@ -749,12 +842,13 @@ function FacturadorContenido() {
           cantidad: it.cantidad,
           precio_unitario: it.precioUnitario,
         }));
-        await supabase.from('items_pedido').insert(itemsPedidoDb);
+        const { error: errItems } = await supabase.from('items_pedido').insert(itemsPedidoDb);
+        if (errItems) throw errItems;
 
         // Si se imputa saldo a favor automáticamente:
         if (montoAImputar > 0) {
           const numFormateado = formatearCodigo(nuevoPedido.numero_secuencial, nuevoPedido.created_at);
-          await supabase.from('pagos').insert({
+          const { error: errPago } = await supabase.from('pagos').insert({
             pedido_id: nuevoPedido.id,
             cliente_id: cliente.id,
             monto: montoAImputar,
@@ -762,8 +856,9 @@ function FacturadorContenido() {
             nota: `Imputación automática al crear pedido #${numFormateado}`,
             fecha: nuevoPedido.created_at || new Date().toISOString(),
           });
+          if (errPago) throw errPago;
 
-          await supabase.from('movimientos_saldo').insert({
+          const { error: errMov } = await supabase.from('movimientos_saldo').insert({
             cliente_id: cliente.id,
             monto: -montoAImputar,
             tipo: 'aplicado',
@@ -771,6 +866,7 @@ function FacturadorContenido() {
             nota: `Aplicado al pedido #${numFormateado}`,
             fecha: nuevoPedido.created_at || new Date().toISOString(),
           });
+          if (errMov) throw errMov;
         }
 
         // Limpiar borrador local
@@ -794,46 +890,56 @@ function FacturadorContenido() {
 
         router.push(`/admin/pedidos/${nuevoPedido.id}`);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      setMensaje({ tipo: 'error', texto: err.message || 'Error al procesar el pedido' });
+      setMensaje({ tipo: 'error', texto: obtenerMensajeError(err, 'Error al procesar el pedido') });
       setGuardandoPedido(false);
       setTimeout(() => setMensaje(null), 4000);
     }
   };
 
   // Limpiar todo
-  const handleLimpiar = () => {
-    if (confirm('¿Limpiar todo el formulario y descartar el borrador actual?')) {
-      setCliente(null);
-      setSaldoAFavorCliente(0);
-      setCobrarConSaldoAFavor(false);
-      setPreciosCliente(new Map());
-      setItems([]);
-      setObservaciones('');
-      setNumeroPresupuesto('');
-      setValidezDias(30);
-      setFechaCreacionEdicion(null);
-      setMensaje(null);
-      setMostrarPreview(false);
-      try {
-        localStorage.removeItem(storageKey);
-      } catch (e) {
-        console.warn(e);
-      }
-      setUltimoGuardadoBorrador(null);
-      if (previewUrl) {
-        URL.revokeObjectURL(previewUrl);
-        setPreviewUrl(null);
-      }
+  const handleLimpiar = async () => {
+    const ok = await confirmar({
+      titulo: 'Limpiar formulario',
+      mensaje: '¿Limpiar todo el formulario y descartar el borrador actual?',
+      confirmarTexto: 'Sí, limpiar',
+      variante: 'danger',
+    });
+    if (!ok) return;
+
+    setCliente(null);
+    setSaldoAFavorCliente(0);
+    setCobrarConSaldoAFavor(false);
+    setPreciosCliente(new Map());
+    setItems([]);
+    setObservaciones('');
+    setNumeroPresupuesto('');
+    setValidezDias(30);
+    setFechaCreacionEdicion(null);
+    setMensaje(null);
+    setMostrarPreview(false);
+    setPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    try {
+      localStorage.removeItem(storageKey);
+    } catch (e) {
+      console.warn(e);
+    }
+    setUltimoGuardadoBorrador(null);
+    if (previewUrl) {
+      URL.revokeObjectURL(previewUrl);
+      setPreviewUrl(null);
     }
   };
 
   if (cargandoEdicion) {
     return (
       <div className="py-20 flex flex-col items-center justify-center gap-3">
-        <div className="h-8 w-8 border-[3px] border-blue-900 border-t-transparent rounded-full animate-spin" />
-        <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">
+        <div className="h-8 w-8 border-[3px] border-blue-900 border-t-transparent rounded-full animate-spin" aria-hidden="true" />
+        <p className="text-xs font-bold text-slate-600 uppercase tracking-wider">
           Cargando datos del pedido para editar...
         </p>
       </div>
@@ -842,12 +948,11 @@ function FacturadorContenido() {
 
   return (
     <div className="space-y-6">
-      
       {/* Banner de Borrador no guardado detectado */}
-      {borradorPendiente && !modoEdicion && (
-        <div className="p-4 bg-blue-50 border border-blue-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-blue-950 animate-in fade-in slide-in-from-top-2">
+      {borradorPendiente && (
+        <div className="p-4 bg-blue-50 border border-blue-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-blue-950 fhl-fade-in">
           <div className="flex items-center gap-2.5">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="text-blue-700 shrink-0">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="text-blue-700 shrink-0" aria-hidden="true">
               <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
               <polyline points="17 21 17 13 7 13 7 21" />
               <polyline points="7 3 7 8 15 8" />
@@ -856,7 +961,7 @@ function FacturadorContenido() {
               <p className="text-xs font-bold text-blue-900">
                 Se detectó un borrador guardado automáticamente
               </p>
-              <p className="text-[11px] text-blue-700">
+              <p className="text-[11px] text-blue-800">
                 {borradorPendiente.cliente ? `Cliente: ${borradorPendiente.cliente.nombre} • ` : ''}
                 {borradorPendiente.items?.length || 0} filtros en la lista (Guardado a las {borradorPendiente.guardadoAt}).
               </p>
@@ -864,14 +969,16 @@ function FacturadorContenido() {
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
+              type="button"
               onClick={handleRestaurarBorrador}
-              className="px-3.5 py-1.5 bg-blue-900 hover:bg-blue-800 text-white rounded-lg text-xs font-bold transition-all shadow-xs cursor-pointer"
+              className="px-3.5 py-2 min-h-[38px] bg-blue-900 hover:bg-blue-800 text-white rounded-lg text-xs font-bold transition-all shadow-xs cursor-pointer"
             >
               Restaurar Borrador
             </button>
             <button
+              type="button"
               onClick={handleDescartarBorrador}
-              className="px-3 py-1.5 bg-white border border-blue-200 hover:bg-red-50 hover:text-red-700 text-slate-600 rounded-lg text-xs font-bold transition-all cursor-pointer"
+              className="px-3 py-2 min-h-[38px] bg-white border border-blue-200 hover:bg-red-50 hover:text-red-700 text-slate-700 rounded-lg text-xs font-bold transition-all cursor-pointer"
             >
               Descartar
             </button>
@@ -883,20 +990,20 @@ function FacturadorContenido() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+            <span className="text-[11px] font-bold text-slate-600 uppercase tracking-widest">
               {modoEdicion ? 'Modificación de Pedido' : 'Ventas & Producción'}
             </span>
             {modoEdicion && (
-              <span className="bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-black px-2 py-0.5 rounded uppercase tracking-wider">
+              <span className="bg-amber-100 text-amber-900 border border-amber-200 text-[11px] font-black px-2 py-0.5 rounded uppercase tracking-wider">
                 Modo Edición
               </span>
             )}
           </div>
 
-          <h2 className="text-2xl font-black text-slate-800 tracking-tight">
+          <h1 className="text-2xl font-black text-slate-900 tracking-tight">
             {modoEdicion ? `Editar Pedido #${numeroPresupuesto || formatearCodigo(pedidoIdAEditar)}` : 'Cargar Nuevo Pedido'}
-          </h2>
-          <p className="text-xs text-slate-500 mt-1">
+          </h1>
+          <p className="text-xs text-slate-600 mt-1">
             {modoEdicion
               ? 'Modificá los filtros, cantidades o cliente asignado y guardá los cambios para actualizar el pedido.'
               : 'Seleccioná el cliente, agregá los filtros y creá el pedido con comprobante PDF inmediato.'}
@@ -906,15 +1013,16 @@ function FacturadorContenido() {
         <div className="flex items-center gap-3">
           {/* Indicador de Autoguardado */}
           {ultimoGuardadoBorrador && (
-            <div className="hidden sm:flex items-center gap-1.5 text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2.5 py-1 rounded-full font-semibold">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+            <div className="hidden sm:flex items-center gap-1.5 text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200/80 px-2.5 py-1 rounded-full font-semibold">
+              <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse" aria-hidden="true" />
               <span>Autoguardado {ultimoGuardadoBorrador}</span>
             </div>
           )}
 
           <button
+            type="button"
             onClick={() => router.push(modoEdicion ? `/admin/pedidos/${pedidoIdAEditar}` : '/admin/pedidos')}
-            className="bg-slate-800 hover:bg-slate-700 text-white px-3.5 py-2 rounded-lg text-xs font-bold transition-all shadow-sm flex items-center gap-1.5 cursor-pointer"
+            className="bg-slate-800 hover:bg-slate-700 text-white px-3.5 py-2 min-h-[40px] rounded-lg text-xs font-bold transition-all shadow-sm flex items-center gap-1.5 cursor-pointer"
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2" />
@@ -929,10 +1037,11 @@ function FacturadorContenido() {
       {/* Mensaje flotante */}
       {mensaje && (
         <div
+          role={mensaje.tipo === 'error' ? 'alert' : 'status'}
           className={`px-4 py-3 rounded-lg text-xs font-bold border transition-all ${
             mensaje.tipo === 'ok'
-              ? 'bg-green-50 text-green-700 border-green-200'
-              : 'bg-red-50 text-red-700 border-red-200'
+              ? 'bg-green-50 text-green-800 border-green-200'
+              : 'bg-red-50 text-red-800 border-red-200'
           }`}
         >
           {mensaje.texto}
@@ -976,12 +1085,12 @@ function FacturadorContenido() {
 
           {/* SECCIÓN 2: Agregar filtros */}
           <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5">
-            <h3 className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-3">
+            <h2 className="text-xs font-bold text-slate-700 uppercase tracking-widest mb-3">
               Agregar Filtros
-            </h3>
+            </h2>
             <BuscadorFiltroAutocompletar onSeleccionar={handleAgregarFiltro} />
             {!cliente && (
-              <p className="text-[11px] text-amber-600 font-semibold mt-2">
+              <p className="text-[11px] text-amber-800 font-semibold mt-2">
                 Seleccioná un cliente para autocompletar su lista de precios personalizada.
               </p>
             )}
@@ -999,40 +1108,43 @@ function FacturadorContenido() {
             <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1.5">
+                  <label htmlFor="facturador-num-presupuesto" className="block text-[11px] font-bold text-slate-600 uppercase tracking-widest mb-1.5">
                     Número de Comprobante / Presupuesto
                   </label>
                   <input
+                    id="facturador-num-presupuesto"
                     type="text"
                     value={numeroPresupuesto}
                     onChange={(e) => setNumeroPresupuesto(e.target.value)}
                     placeholder="Ej: 2026-0019 (Secuencial automático)"
-                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-900 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
                 </div>
                 <div>
-                  <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1.5">
+                  <label htmlFor="facturador-validez" className="block text-[11px] font-bold text-slate-600 uppercase tracking-widest mb-1.5">
                     Validez (días)
                   </label>
                   <input
+                    id="facturador-validez"
                     type="number"
                     min="1"
                     value={validezDias}
-                    onChange={(e) => setValidezDias(Math.max(1, parseInt(e.target.value) || 1))}
-                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    onChange={(e) => setValidezDias(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-900 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
                 </div>
               </div>
               <div>
-                <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1.5">
+                <label htmlFor="facturador-observaciones" className="block text-[11px] font-bold text-slate-600 uppercase tracking-widest mb-1.5">
                   Observaciones
                 </label>
                 <textarea
+                  id="facturador-observaciones"
                   value={observaciones}
                   onChange={(e) => setObservaciones(e.target.value)}
                   placeholder="Notas adicionales o requerimientos del pedido..."
                   rows={2}
-                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 resize-none focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-900 placeholder:text-slate-500 resize-none focus:outline-none focus:ring-2 focus:ring-blue-600"
                 />
               </div>
             </div>
@@ -1138,48 +1250,49 @@ function FacturadorContenido() {
         {/* Previsualización (Columna derecha - 5 cols) */}
         <div className="lg:col-span-5 lg:sticky lg:top-24 space-y-4">
           <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 flex flex-col min-h-[450px]">
-            <h3 className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-3">
+            <h2 className="text-xs font-bold text-slate-700 uppercase tracking-widest mb-3">
               Vista Previa del Documento
-            </h3>
+            </h2>
 
             {!cliente || items.length === 0 ? (
               <div className="flex-1 flex flex-col items-center justify-center text-center p-6 bg-slate-50 border border-dashed border-slate-200 rounded-lg">
-                <svg className="text-slate-300 mb-2" width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+                <svg className="text-slate-400 mb-2" width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
                   <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z" />
                   <polyline points="14 2 14 8 20 8" />
                 </svg>
-                <p className="text-xs font-semibold text-slate-500">
+                <p className="text-xs font-semibold text-slate-600">
                   Completá los datos del presupuesto o pedido para habilitar la vista previa.
                 </p>
               </div>
             ) : (
               <div className="flex-1 flex flex-col space-y-3">
                 <button
+                  type="button"
                   onClick={actualizarPrevisualizacion}
-                  disabled={cargandoPreview || generando}
-                  className="w-full bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold py-2.5 px-4 rounded-lg transition-colors flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
+                  disabled={cargandoPreview || guardandoPedido}
+                  className="w-full bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold py-2.5 min-h-[40px] px-4 rounded-lg transition-colors flex items-center justify-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-60"
                 >
                   {cargandoPreview ? (
                     <>
-                      <div className="h-3.5 w-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                      <div className="h-3.5 w-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" aria-hidden="true" />
                       <span>Cargando Vista Previa...</span>
                     </>
                   ) : (
                     <>
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
                         <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 11-.57-8.38l5.67-5.67" />
                       </svg>
-                      <span>{previewUrl ? 'Actualizar Vista Previa' : 'Ver Vista Previa'}</span>
+                      <span>{previewVisibleUrl ? 'Actualizar Vista Previa' : 'Ver Vista Previa'}</span>
                     </>
                   )}
                 </button>
 
-                {previewUrl ? (
+                {previewVisibleUrl ? (
                   esMobile ? (
                     <div className="flex-grow flex flex-col items-center justify-center text-center p-6 bg-slate-50 border border-slate-200 rounded-lg h-[350px] space-y-4">
                       <p className="text-xs font-bold text-slate-800">Documento Generado</p>
                       <a
-                        href={previewUrl}
+                        href={previewVisibleUrl}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="w-full bg-slate-800 text-white text-xs font-bold py-2.5 px-4 rounded-lg text-center flex items-center justify-center gap-1.5"
@@ -1190,7 +1303,7 @@ function FacturadorContenido() {
                   ) : (
                     <div className="flex-grow border border-slate-200 rounded-lg overflow-hidden h-[480px]">
                       <iframe
-                        src={`${previewUrl}#toolbar=0&navpanes=0`}
+                        src={`${previewVisibleUrl}#toolbar=0&navpanes=0`}
                         className="w-full h-full"
                         title="Vista previa del presupuesto"
                       />
@@ -1198,7 +1311,7 @@ function FacturadorContenido() {
                   )
                 ) : (
                   <div className="flex-grow flex flex-col items-center justify-center text-center p-6 bg-slate-50 border border-dashed border-slate-200 rounded-lg h-[480px]">
-                    <p className="text-xs text-slate-500">
+                    <p className="text-xs text-slate-600">
                       Hacé click en <strong>Ver Vista Previa</strong> para generar una copia interactiva del documento.
                     </p>
                   </div>
@@ -1207,15 +1320,16 @@ function FacturadorContenido() {
             )}
           </div>
         </div>
-
       </div>
+
+      {dialogo}
     </div>
   );
 }
 
 export default function FacturadorPage() {
   return (
-    <Suspense fallback={<div className="py-20 text-center text-xs font-semibold text-slate-400">Cargando facturador...</div>}>
+    <Suspense fallback={<div className="py-20 text-center text-xs font-semibold text-slate-600">Cargando facturador...</div>}>
       <FacturadorContenido />
     </Suspense>
   );

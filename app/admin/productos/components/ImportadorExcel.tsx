@@ -1,9 +1,10 @@
 'use client';
 
 import { useState } from 'react';
-import * as XLSX from 'xlsx';
 import { supabase } from '@/lib/supabase';
-import type { Filtro, Vehiculo, ListaPrecio } from '@/lib/types';
+import { fetchAllRows } from '@/lib/supabase-pagination';
+import AccessibleModal from '@/app/components/AccessibleModal';
+import type { ListaPrecio } from '@/lib/types';
 
 interface ImportadorExcelProps {
   tipo: 'filtros' | 'vehiculos';
@@ -12,6 +13,7 @@ interface ImportadorExcelProps {
 }
 
 interface FilaPreviewFiltro {
+  rowIndex: number;
   tipoAccion: 'nuevo' | 'actualizar' | 'sin_cambios' | 'error';
   errorMsg?: string;
   codigo_fhl: string;
@@ -24,6 +26,7 @@ interface FilaPreviewFiltro {
 }
 
 interface FilaPreviewVehiculo {
+  rowIndex: number;
   tipoAccion: 'nuevo' | 'actualizar' | 'sin_cambios' | 'error';
   id?: number;
   errorMsg?: string;
@@ -86,7 +89,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
       .replace(/[^a-z0-9]/g, '');
   };
 
-  const limpiarPrecio = (val: any): number => {
+  const limpiarPrecio = (val: unknown): number => {
     if (val === undefined || val === null) return 0;
     if (typeof val === 'number') return isNaN(val) ? 0 : val;
 
@@ -107,7 +110,19 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
     return isNaN(num) ? 0 : num;
   };
 
+  const MAX_FILE_BYTES = 25 * 1024 * 1024;
+
   const procesarArchivo = async (file: File) => {
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    if (!['xlsx', 'xls', 'csv'].includes(ext)) {
+      setErrorGlobal('Formato no válido. Seleccioná un archivo .xlsx, .xls o .csv.');
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      setErrorGlobal('El archivo supera el límite permitido de 25 MB.');
+      return;
+    }
+
     setArchivo(file);
     setProcesando(true);
     setErrorGlobal(null);
@@ -115,11 +130,17 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
     setAuditoriaIA(null);
 
     try {
+      const XLSX = await import('xlsx');
       const buffer = await file.arrayBuffer();
       const workbook = XLSX.read(buffer, { type: 'array' });
       const firstSheetName = workbook.SheetNames[0];
+      if (!firstSheetName) {
+        setErrorGlobal('El archivo no contiene hojas legibles.');
+        setProcesando(false);
+        return;
+      }
       const sheet = workbook.Sheets[firstSheetName];
-      const rawRows: Record<string, any>[] = XLSX.utils.sheet_to_json(sheet, { defval: '' });
+      const rawRows: Record<string, unknown>[] = XLSX.utils.sheet_to_json(sheet, { defval: '' });
 
       if (rawRows.length === 0) {
         setErrorGlobal('El archivo seleccionado está vacío o no contiene filas legibles.');
@@ -128,34 +149,43 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
       }
 
       if (tipo === 'filtros') {
-        // Cargar en paralelo: filtros en Tabla A, listas de precios activas, e items de precios actuales
-        const [dbFiltrosRes, listasRes, itemsPreciosRes] = await Promise.all([
-          supabase
-            .from('Tabla A')
-            .select('codigo_fhl, equivalencias, dimensiones, descripcion_aplicacion, precio, activo'),
-          supabase
-            .from('listas_precios')
-            .select('*')
-            .eq('eliminado', false)
-            .order('created_at', { ascending: true }),
-          supabase
-            .from('items_lista_precio')
-            .select('lista_id, codigo_fhl, precio')
-            .range(0, 9999),
-        ]);
-
-        const dbMap = new Map<string, any>();
-        if (dbFiltrosRes.data) {
-          dbFiltrosRes.data.forEach((f: any) => dbMap.set(f.codigo_fhl.trim().toUpperCase(), f));
+        interface FiltroTablaARow {
+          codigo_fhl: string;
+          equivalencias: string | null;
+          dimensiones: string | null;
+          descripcion_aplicacion: string | null;
+          precio: number | null;
+          activo: boolean | null;
         }
 
-        const listas = (listasRes.data || []) as ListaPrecio[];
+        // Cargar en paralelo con paginación completa: filtros en Tabla A, listas activas e ítems actuales
+        const [dbFiltros, listas, itemsPrecios] = await Promise.all([
+          fetchAllRows<FiltroTablaARow>('Tabla A', {
+            select: 'codigo_fhl, equivalencias, dimensiones, descripcion_aplicacion, precio, activo',
+          }),
+          fetchAllRows<ListaPrecio>('listas_precios', {
+            orderBy: 'created_at',
+            ascending: true,
+            applyFilter: (q) => q.eq('eliminado', false),
+          }),
+          fetchAllRows<{ lista_id: string; codigo_fhl: string; precio: number }>('items_lista_precio', {
+            select: 'lista_id, codigo_fhl, precio',
+          }),
+        ]);
+
+        const dbMap = new Map<string, FiltroTablaARow>();
+        dbFiltros.forEach((f) => {
+          if (f.codigo_fhl) dbMap.set(f.codigo_fhl.trim().toUpperCase(), f);
+        });
+
         setListasActivas(listas);
 
         // Mapa de precios actuales por [codigoUpper_listaId]
         const mapaPreciosActuales = new Map<string, number>();
-        (itemsPreciosRes.data || []).forEach((it: any) => {
-          mapaPreciosActuales.set(`${it.codigo_fhl.trim().toUpperCase()}_${it.lista_id}`, Number(it.precio));
+        itemsPrecios.forEach((it) => {
+          if (it.codigo_fhl) {
+            mapaPreciosActuales.set(`${it.codigo_fhl.trim().toUpperCase()}_${it.lista_id}`, Number(it.precio));
+          }
         });
 
         // Identificar listas por normalización de nombre
@@ -221,6 +251,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
 
           if (!codigo) {
             preview.push({
+              rowIndex: preview.length,
               tipoAccion: 'error',
               errorMsg: 'Código FHL vacío',
               codigo_fhl: '—',
@@ -247,6 +278,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
 
           if (!existente) {
             preview.push({
+              rowIndex: preview.length,
               tipoAccion: 'nuevo',
               codigo_fhl: codigoUpper,
               equivalencias: equiv,
@@ -277,6 +309,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
             }
 
             preview.push({
+              rowIndex: preview.length,
               tipoAccion: cambio ? 'actualizar' : 'sin_cambios',
               codigo_fhl: codigoUpper,
               equivalencias: equiv,
@@ -291,13 +324,19 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
 
         setFilasFiltros(preview);
       } else {
-        // Vehículos (Tabla B)
-        const [dbVehiculosRes, dbFiltrosRes] = await Promise.all([
-          supabase.from('Tabla B').select('*').eq('eliminado', false),
-          supabase.from('Tabla A').select('codigo_fhl').or('eliminado.is.null,eliminado.eq.false'),
-        ]);
+        interface VehiculoTablaBRow {
+          id: number;
+          marca: string | null;
+          modelo: string | null;
+          version: string | null;
+          ['año']: string | null;
+          filtro_asociado: string | null;
+        }
 
-        const dbVehiculos = dbVehiculosRes.data || [];
+        // Vehículos (Tabla B) con paginación completa
+        const dbVehiculos = await fetchAllRows<VehiculoTablaBRow>('Tabla B', {
+          applyFilter: (q) => q.eq('eliminado', false),
+        });
         const preview: FilaPreviewVehiculo[] = [];
 
         rawRows.forEach((row) => {
@@ -326,6 +365,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
 
           if (!marca || !modelo || !filtro) {
             preview.push({
+              rowIndex: preview.length,
               tipoAccion: 'error',
               errorMsg: 'Faltan campos requeridos (marca, modelo o filtro)',
               marca: marca || '—',
@@ -343,7 +383,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
 
           // Buscar coincidencia exacta por (marca, modelo, versión, filtro)
           const existente = dbVehiculos.find(
-            (v: any) =>
+            (v) =>
               v.marca?.toUpperCase() === marcaUpper &&
               v.modelo?.toUpperCase() === modeloUpper &&
               (v.version ?? '') === (version ?? '') &&
@@ -352,6 +392,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
 
           if (!existente) {
             preview.push({
+              rowIndex: preview.length,
               tipoAccion: 'nuevo',
               marca: marcaUpper,
               modelo: modeloUpper,
@@ -363,6 +404,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
             // Si el vehículo existe pero cambió el año, actualizar
             const anioCambio = (existente.año ?? '') !== (anio ?? '');
             preview.push({
+              rowIndex: preview.length,
               tipoAccion: anioCambio ? 'actualizar' : 'sin_cambios',
               id: existente.id,
               marca: marcaUpper,
@@ -376,31 +418,42 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
 
         setFilasVehiculos(preview);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      setErrorGlobal(err.message || 'Error al procesar el archivo');
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : typeof err === 'object' && err !== null && 'message' in err && typeof (err as { message?: unknown }).message === 'string'
+          ? (err as { message: string }).message
+          : 'Error al procesar el archivo';
+      setErrorGlobal(msg);
     } finally {
       setProcesando(false);
     }
   };
 
-  const ejecutarAuditoriaIA = async (filasParaAuditar: any[]) => {
+  const ejecutarAuditoriaIA = async (filasParaAuditar: Array<FilaPreviewFiltro | FilaPreviewVehiculo>) => {
     if (!filasParaAuditar || filasParaAuditar.length === 0) return;
     setAuditandoIA(true);
+    setErrorGlobal(null);
     try {
       const res = await fetch('/api/admin/auditoria-excel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tipo, filas: filasParaAuditar }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success && data.auditoria) {
-          setAuditoriaIA(data.auditoria);
-        }
+      const data = await res.json();
+      if (!res.ok || !data.success || !data.auditoria) {
+        throw new Error(data.error || 'No se pudo completar la auditoría IA.');
       }
-    } catch (e) {
+      setAuditoriaIA(data.auditoria);
+    } catch (e: unknown) {
       console.error('Error en auditoría IA:', e);
+      const msg =
+        e instanceof Error && e.message
+          ? e.message
+          : 'Error al ejecutar la auditoría IA.';
+      setErrorGlobal(msg);
     } finally {
       setAuditandoIA(false);
     }
@@ -413,21 +466,26 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
 
     try {
       if (tipo === 'filtros') {
-        const filasValidas = filasFiltros.filter((f) => f.tipoAccion !== 'error');
-        if (filasValidas.length === 0) {
+        const filasValidasRaw = filasFiltros.filter((f) => f.tipoAccion !== 'error');
+        if (filasValidasRaw.length === 0) {
           setErrorGlobal('No hay filas válidas para importar.');
           setImportando(false);
           return;
         }
 
+        // Deduplicar por codigo_fhl (conservando la última fila) para evitar error de doble upsert en el mismo lote
+        const mapaUnicas = new Map<string, FilaPreviewFiltro>();
+        for (const f of filasValidasRaw) {
+          mapaUnicas.set(f.codigo_fhl.trim().toUpperCase(), f);
+        }
+        const filasValidas = Array.from(mapaUnicas.values());
+
         // Obtener listas activas si no estaban en memoria
         let listas = listasActivas;
         if (listas.length === 0) {
-          const { data: dbListas } = await supabase
-            .from('listas_precios')
-            .select('*')
-            .eq('eliminado', false);
-          listas = (dbListas || []) as ListaPrecio[];
+          listas = await fetchAllRows<ListaPrecio>('listas_precios', {
+            applyFilter: (q) => q.eq('eliminado', false),
+          });
           setListasActivas(listas);
         }
 
@@ -464,7 +522,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
           setProgreso(Math.round(((i + 1) / totalLotes) * 50));
         }
 
-        // 2. Sincronizar automáticamente items_lista_precio para todas las listas activas
+        // 2. Sincronizar automáticamente items_lista_precio para las listas activas manuales (o columnas explícitas)
         if (listas.length > 0) {
           const payloadItemsPrecios: { lista_id: string; codigo_fhl: string; precio: number }[] = [];
 
@@ -474,13 +532,14 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
 
               if (fila.preciosListas && fila.preciosListas[lista.id] !== undefined) {
                 precioParaEstaLista = fila.preciosListas[lista.id];
+              } else if (lista.tipo_ajuste === 'porcentaje') {
+                continue; // Listas por porcentaje se calculan dinámicamente
               } else if (fila.tipoAccion === 'nuevo') {
-                // Para filtros nuevos sin columna específica por lista, inicializar con fila.precio para 0 huérfanos
                 precioParaEstaLista = fila.precio ?? 0;
               } else if (lista.nombre.toLowerCase().includes('mayorista base') && fila.precio !== undefined) {
                 precioParaEstaLista = fila.precio;
               } else {
-                continue; // Si ya existe y no vino precio para esta lista, mantener el que ya tenía
+                continue;
               }
 
               payloadItemsPrecios.push({
@@ -501,7 +560,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                 .from('items_lista_precio')
                 .upsert(chunk, { onConflict: 'lista_id,codigo_fhl' });
 
-              if (errItems) console.warn('Aviso al actualizar items_lista_precio:', errItems.message);
+              if (errItems) throw new Error(`Error al sincronizar listas de precios: ${errItems.message}`);
 
               setProgreso(50 + Math.round(((i + 1) / totalLotesItems) * 50));
             }
@@ -513,7 +572,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
         }
 
         setResultadoFinal(
-          `Importación finalizada con éxito: ${insertados} filtros nuevos y ${actualizados} actualizados, con precios sincronizados en las ${listas.length} listas.`
+          `Importación finalizada con éxito: ${insertados} filtros nuevos y ${actualizados} actualizados, con precios sincronizados en ${listas.filter((l) => l.tipo_ajuste !== 'porcentaje').length} lista(s) manual(es).`
         );
       } else {
         // Vehículos (Tabla B)
@@ -524,13 +583,13 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
           return;
         }
 
-        // Consultar catálogo en Tabla A para garantizar 0 huérfanos
-        const { data: dbFiltros } = await supabase
-          .from('Tabla A')
-          .select('codigo_fhl')
-          .or('eliminado.is.null,eliminado.eq.false');
+        // Consultar catálogo completo en Tabla A con paginación para garantizar 0 huérfanos
+        const dbFiltros = await fetchAllRows<{ codigo_fhl: string }>('Tabla A', {
+          select: 'codigo_fhl',
+          applyFilter: (q) => q.or('eliminado.is.null,eliminado.eq.false'),
+        });
 
-        const setCatalogoA = new Set((dbFiltros || []).map((f: any) => f.codigo_fhl.trim().toUpperCase()));
+        const setCatalogoA = new Set(dbFiltros.map((f) => f.codigo_fhl.trim().toUpperCase()));
         const filtrosFaltantesCrear = new Set<string>();
 
         for (const fila of filasValidas) {
@@ -549,7 +608,9 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
             precio: 0,
           }));
           const { error: errFaltantes } = await supabase.from('Tabla A').insert(faltantes);
-          if (errFaltantes) console.warn('Aviso al auto-crear filtros asociados en Tabla A:', errFaltantes.message);
+          if (errFaltantes) {
+            throw new Error(`Error al auto-crear filtros asociados en Catálogo: ${errFaltantes.message}`);
+          }
         }
 
         let insertados = 0;
@@ -571,7 +632,8 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
               eliminado: false,
             }));
             const { error: errIns } = await supabase.from('Tabla B').insert(chunk);
-            if (!errIns) insertados += chunk.length;
+            if (errIns) throw new Error(`Error al insertar vehículos: ${errIns.message}`);
+            insertados += chunk.length;
             setProgreso(Math.round(((i + chunk.length) / filasValidas.length) * 80));
           }
         }
@@ -583,7 +645,8 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
               .from('Tabla B')
               .update({ año: f.año })
               .eq('id', f.id);
-            if (!errUpd) actualizados++;
+            if (errUpd) throw new Error(`Error al actualizar vehículo ${f.marca} ${f.modelo}: ${errUpd.message}`);
+            actualizados++;
           }
         }
 
@@ -594,9 +657,15 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
       }
 
       onFinalizado();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      setErrorGlobal(err.message || 'Error durante la importación');
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : typeof err === 'object' && err !== null && 'message' in err && typeof (err as { message?: unknown }).message === 'string'
+          ? (err as { message: string }).message
+          : 'Error durante la importación';
+      setErrorGlobal(msg);
     } finally {
       setImportando(false);
     }
@@ -604,37 +673,47 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
 
   // Descarga de Plantilla Multi-Lista
   const descargarPlantilla = async () => {
+    setErrorGlobal(null);
     try {
+      const XLSX = await import('xlsx');
       if (tipo === 'filtros') {
-        const [filtrosRes, listasRes, itemsPreciosRes] = await Promise.all([
-          supabase
-            .from('Tabla A')
-            .select('codigo_fhl, equivalencias, dimensiones, descripcion_aplicacion, precio, activo')
-            .eq('eliminado', false)
-            .order('codigo_fhl', { ascending: true }),
-          supabase
-            .from('listas_precios')
-            .select('*')
-            .eq('eliminado', false)
-            .order('created_at', { ascending: true }),
-          supabase
-            .from('items_lista_precio')
-            .select('lista_id, codigo_fhl, precio')
-            .range(0, 9999),
+        interface FiltroPlantillaRow {
+          codigo_fhl: string;
+          equivalencias: string | null;
+          dimensiones: string | null;
+          descripcion_aplicacion: string | null;
+          precio: number | null;
+          activo: boolean | null;
+        }
+
+        const [filtros, listas, itemsPrecios] = await Promise.all([
+          fetchAllRows<FiltroPlantillaRow>('Tabla A', {
+            select: 'codigo_fhl, equivalencias, dimensiones, descripcion_aplicacion, precio, activo',
+            orderBy: 'codigo_fhl',
+            ascending: true,
+            applyFilter: (q) => q.eq('eliminado', false),
+          }),
+          fetchAllRows<ListaPrecio>('listas_precios', {
+            orderBy: 'created_at',
+            ascending: true,
+            applyFilter: (q) => q.eq('eliminado', false),
+          }),
+          fetchAllRows<{ lista_id: string; codigo_fhl: string; precio: number }>('items_lista_precio', {
+            select: 'lista_id, codigo_fhl, precio',
+          }),
         ]);
 
-        const listas = (listasRes.data || []) as ListaPrecio[];
-        const filtros = filtrosRes.data || [];
-
         const mapaPrecios = new Map<string, number>();
-        (itemsPreciosRes.data || []).forEach((it: any) => {
-          mapaPrecios.set(`${it.codigo_fhl.trim().toUpperCase()}_${it.lista_id}`, Number(it.precio));
+        itemsPrecios.forEach((it) => {
+          if (it.codigo_fhl) {
+            mapaPrecios.set(`${it.codigo_fhl.trim().toUpperCase()}_${it.lista_id}`, Number(it.precio));
+          }
         });
 
-        const rows =
+        const rows: Record<string, unknown>[] =
           filtros.length > 0
-            ? filtros.map((f: any) => {
-                const filaExcel: Record<string, any> = {
+            ? filtros.map((f) => {
+                const filaExcel: Record<string, unknown> = {
                   codigo_fhl: f.codigo_fhl || '',
                   equivalencias: f.equivalencias || '',
                   dimensiones: f.dimensiones || '',
@@ -651,7 +730,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
               })
             : [
                 (() => {
-                  const demo: Record<string, any> = {
+                  const demo: Record<string, unknown> = {
                     codigo_fhl: 'FHL-001',
                     equivalencias: 'AKX-1014, CF-8890, CU-4442',
                     dimensiones: 'Largo: 215 mm, Ancho: 195 mm, Alto: 25 mm',
@@ -680,16 +759,23 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
         XLSX.utils.book_append_sheet(wb, ws, 'Catalogo_FHL');
         XLSX.writeFile(wb, 'catalogo_filtros_con_listas_precios.xlsx');
       } else {
-        const { data: vehiculos } = await supabase
-          .from('Tabla B')
-          .select('*')
-          .eq('eliminado', false)
-          .order('marca', { ascending: true })
-          .order('modelo', { ascending: true });
+        interface VehiculoPlantillaRow {
+          marca: string | null;
+          modelo: string | null;
+          version: string | null;
+          ['año']: string | null;
+          filtro_asociado: string | null;
+        }
+
+        const vehiculos = await fetchAllRows<VehiculoPlantillaRow>('Tabla B', {
+          orderBy: 'marca',
+          ascending: true,
+          applyFilter: (q) => q.eq('eliminado', false),
+        });
 
         const rows =
-          vehiculos && vehiculos.length > 0
-            ? vehiculos.map((v: any) => ({
+          vehiculos.length > 0
+            ? vehiculos.map((v) => ({
                 marca: v.marca || '',
                 modelo: v.modelo || '',
                 version: v.version || '',
@@ -719,8 +805,15 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
         XLSX.utils.book_append_sheet(wb, ws, 'Vehiculos_FHL');
         XLSX.writeFile(wb, 'catalogo_vehiculos_tabla_b.xlsx');
       }
-    } catch (e) {
+    } catch (e: unknown) {
       console.error('Error al descargar plantilla:', e);
+      const msg =
+        e instanceof Error && e.message
+          ? e.message
+          : typeof e === 'object' && e !== null && 'message' in e && typeof (e as { message?: unknown }).message === 'string'
+          ? (e as { message: string }).message
+          : 'Error al generar la plantilla Excel.';
+      setErrorGlobal(msg);
     }
   };
 
@@ -781,32 +874,42 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
   const listaFiltrosRender = filasFiltrosVisibles.slice(0, limiteMostrar);
   const listaVehiculosRender = filasVehiculosVisibles.slice(0, limiteMostrar);
 
-  const alertasPorIndice = new Map<number, AlertaAuditoria>();
+  const alertasPorIndice = new Map<number, AlertaAuditoria[]>();
   if (auditoriaIA?.filasConAlerta) {
     auditoriaIA.filasConAlerta.forEach((a) => {
-      alertasPorIndice.set(a.index - 1, a);
+      const idxBaseCero = a.index - 1;
+      const lista = alertasPorIndice.get(idxBaseCero) || [];
+      lista.push(a);
+      alertasPorIndice.set(idxBaseCero, lista);
     });
   }
 
   return (
-    <div className="fixed inset-0 z-[1000] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white rounded-xl shadow-2xl max-w-5xl w-full p-6 max-h-[90vh] flex flex-col animate-in zoom-in-95 duration-150 border border-slate-200">
+    <AccessibleModal
+      open={true}
+      onClose={importando ? () => {} : onCerrar}
+      labelledBy="importador-general-title"
+      maxWidthClass="max-w-5xl"
+      zIndexClass="z-[1000]"
+    >
+      <div className="p-6 max-h-[90vh] flex flex-col">
 
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-100 pb-4 mb-4">
           <div>
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+            <span className="text-[11px] font-bold text-slate-600 uppercase tracking-widest">
               Carga Masiva con Sincronización Inteligente
             </span>
-            <h3 className="text-xl font-black text-slate-800">
+            <h2 id="importador-general-title" className="text-xl font-black text-slate-900">
               Importar {tipo === 'filtros' ? 'Filtros (Tabla A) y Precios de Listas' : 'Vehículos (Tabla B)'} desde Excel / CSV
-            </h3>
+            </h2>
           </div>
           <button
+            type="button"
             onClick={onCerrar}
             disabled={importando}
             aria-label="Cerrar ventana de importación"
-            className="text-slate-400 hover:text-slate-700 p-1.5 rounded-md hover:bg-slate-100 transition-colors cursor-pointer"
+            className="text-slate-500 hover:text-slate-800 p-2 min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-md hover:bg-slate-100 transition-colors cursor-pointer disabled:opacity-50"
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
               <line x1="18" y1="6" x2="6" y2="18" />
@@ -816,13 +919,13 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
         </div>
 
         {errorGlobal && (
-          <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-md text-red-700 text-xs font-semibold">
+          <div role="alert" className="mb-4 p-3 bg-red-50 border border-red-200 rounded-md text-red-800 text-xs font-semibold">
             {errorGlobal}
           </div>
         )}
 
         {resultadoFinal && (
-          <div className="mb-4 p-4 bg-green-50 border border-green-200 rounded-md text-green-800 text-sm font-bold flex items-center gap-2">
+          <div role="status" aria-live="polite" className="mb-4 p-4 bg-green-50 border border-green-200 rounded-md text-green-900 text-sm font-bold flex items-center gap-2">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
               <polyline points="20 6 9 17 4 12" />
             </svg>
@@ -854,7 +957,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
               <button
                 type="button"
                 onClick={descargarPlantilla}
-                className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white font-bold rounded-md transition-all shadow-xs flex items-center gap-1.5 shrink-0 cursor-pointer text-xs"
+                className="px-4 py-2 min-h-[38px] bg-blue-900 hover:bg-blue-800 text-white font-bold rounded-md transition-all shadow-xs flex items-center gap-1.5 shrink-0 cursor-pointer text-xs"
               >
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                   <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" />
@@ -876,7 +979,9 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                 onDragLeave={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  setArrastrando(false);
+                  if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                    setArrastrando(false);
+                  }
                 }}
                 onDrop={(e) => {
                   e.preventDefault();
@@ -900,7 +1005,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                       procesarArchivo(e.target.files[0]);
                     }
                   }}
-                  className="hidden"
+                  className="sr-only"
                 />
                 <label
                   htmlFor="input-archivo-excel-general"
@@ -919,7 +1024,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                       ? 'Soltá tu archivo aquí'
                       : 'Hacé clic para seleccionar tu archivo .xlsx, .xls o .csv o arrastralo aquí'}
                   </span>
-                  <span className="text-xs text-slate-500 mt-1 text-center">
+                  <span className="text-xs text-slate-600 mt-1 text-center">
                     {tipo === 'filtros'
                       ? 'Admite: codigo_fhl, equivalencias, dimensiones, descripcion_aplicacion, activo, y columnas de listas de precios (ej. Mayorista 1, Comercio).'
                       : 'Admite: marca, modelo, version, año, filtro_asociado.'}
@@ -957,8 +1062,8 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
 
         {procesando && (
           <div className="py-12 flex flex-col items-center justify-center gap-3">
-            <div className="h-8 w-8 border-[3px] border-blue-900 border-t-transparent rounded-full animate-spin" />
-            <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">
+            <div className="h-8 w-8 border-[3px] border-blue-900 border-t-transparent rounded-full animate-spin" aria-hidden="true" />
+            <p className="text-xs font-bold text-slate-600 uppercase tracking-wider">
               Analizando archivo y comparando con la base de datos...
             </p>
           </div>
@@ -970,9 +1075,9 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
             
             {/* Panel de Diagnóstico IA */}
             {auditandoIA && (
-              <div className="mb-3 p-3 bg-blue-50 border border-blue-200 rounded-lg flex items-center justify-between animate-pulse text-xs text-blue-900 font-semibold">
+              <div className="mb-3 p-3 bg-blue-50 border border-blue-200 rounded-lg flex items-center justify-between text-xs text-blue-900 font-semibold">
                 <div className="flex items-center gap-2">
-                  <div className="h-4 w-4 border-2 border-blue-900 border-t-transparent rounded-full animate-spin" />
+                  <div className="h-4 w-4 border-2 border-blue-900 border-t-transparent rounded-full animate-spin" aria-hidden="true" />
                   <span>Auditor IA analizando coherencia de precios, dimensiones y códigos...</span>
                 </div>
               </div>
@@ -995,7 +1100,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                     </svg>
                     <span>Diagnóstico del Auditor IA</span>
                     <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider ${
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-black uppercase tracking-wider ${
                         auditoriaIA.dictamen === 'Aprobado'
                           ? 'bg-emerald-200 text-emerald-900'
                           : auditoriaIA.dictamen === 'Advertencias'
@@ -1010,7 +1115,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                   <button
                     type="button"
                     onClick={() => ejecutarAuditoriaIA(tipo === 'filtros' ? filasFiltros : filasVehiculos)}
-                    className="text-[11px] underline hover:opacity-75 font-semibold cursor-pointer"
+                    className="text-xs underline hover:opacity-75 font-semibold cursor-pointer py-1"
                   >
                     Re-auditar con IA
                   </button>
@@ -1021,7 +1126,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                 {auditoriaIA.recomendaciones && auditoriaIA.recomendaciones.length > 0 && (
                   <div className="pt-2 border-t border-slate-200/60 space-y-1">
                     <span className="font-bold text-[11px] text-slate-800">Recomendaciones de Calidad:</span>
-                    <ul className="list-disc list-inside text-[11px] text-slate-600 space-y-0.5">
+                    <ul className="list-disc list-inside text-[11px] text-slate-700 space-y-0.5">
                       {auditoriaIA.recomendaciones.map((rec, i) => (
                         <li key={i}>{rec}</li>
                       ))}
@@ -1033,11 +1138,12 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
 
             {/* Badges de filtro rápido y Buscador */}
             <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
-              <div className="flex items-center gap-1.5 flex-wrap">
+              <div className="flex items-center gap-1.5 flex-wrap" role="group" aria-label="Filtrar filas por estado">
                 <button
                   type="button"
+                  aria-pressed={filtroEstadoPreview === 'todos'}
                   onClick={() => setFiltroEstadoPreview('todos')}
-                  className={`px-2.5 py-1 rounded text-xs font-bold transition-colors cursor-pointer ${
+                  className={`px-2.5 py-1.5 min-h-[34px] rounded text-xs font-bold transition-colors cursor-pointer ${
                     filtroEstadoPreview === 'todos'
                       ? 'bg-slate-800 text-white'
                       : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
@@ -1047,8 +1153,9 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                 </button>
                 <button
                   type="button"
+                  aria-pressed={filtroEstadoPreview === 'nuevos'}
                   onClick={() => setFiltroEstadoPreview('nuevos')}
-                  className={`px-2.5 py-1 rounded text-xs font-bold transition-colors cursor-pointer ${
+                  className={`px-2.5 py-1.5 min-h-[34px] rounded text-xs font-bold transition-colors cursor-pointer ${
                     filtroEstadoPreview === 'nuevos'
                       ? 'bg-green-700 text-white'
                       : 'bg-green-50 text-green-800 hover:bg-green-100'
@@ -1058,10 +1165,11 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                 </button>
                 <button
                   type="button"
+                  aria-pressed={filtroEstadoPreview === 'actualizar'}
                   onClick={() => setFiltroEstadoPreview('actualizar')}
-                  className={`px-2.5 py-1 rounded text-xs font-bold transition-colors cursor-pointer ${
+                  className={`px-2.5 py-1.5 min-h-[34px] rounded text-xs font-bold transition-colors cursor-pointer ${
                     filtroEstadoPreview === 'actualizar'
-                      ? 'bg-amber-600 text-white'
+                      ? 'bg-amber-700 text-white'
                       : 'bg-amber-50 text-amber-900 hover:bg-amber-100'
                   }`}
                 >
@@ -1069,11 +1177,12 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                 </button>
                 <button
                   type="button"
+                  aria-pressed={filtroEstadoPreview === 'sin_cambios'}
                   onClick={() => setFiltroEstadoPreview('sin_cambios')}
-                  className={`px-2.5 py-1 rounded text-xs font-bold transition-colors cursor-pointer ${
+                  className={`px-2.5 py-1.5 min-h-[34px] rounded text-xs font-bold transition-colors cursor-pointer ${
                     filtroEstadoPreview === 'sin_cambios'
-                      ? 'bg-slate-500 text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      ? 'bg-slate-700 text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                   }`}
                 >
                   {totalSinCambios} Sin Cambios
@@ -1081,11 +1190,12 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                 {totalErrores > 0 && (
                   <button
                     type="button"
+                    aria-pressed={filtroEstadoPreview === 'error'}
                     onClick={() => setFiltroEstadoPreview('error')}
-                    className={`px-2.5 py-1 rounded text-xs font-bold transition-colors cursor-pointer ${
+                    className={`px-2.5 py-1.5 min-h-[34px] rounded text-xs font-bold transition-colors cursor-pointer ${
                       filtroEstadoPreview === 'error'
                         ? 'bg-red-700 text-white'
-                        : 'bg-red-50 text-red-700 hover:bg-red-100'
+                        : 'bg-red-50 text-red-800 hover:bg-red-100'
                     }`}
                   >
                     {totalErrores} Errores
@@ -1094,12 +1204,16 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
               </div>
 
               <div className="flex items-center gap-2">
+                <label htmlFor="busqueda-preview-general" className="sr-only">
+                  Buscar en la previsualización
+                </label>
                 <input
-                  type="text"
+                  id="busqueda-preview-general"
+                  type="search"
                   placeholder="Buscar en la previsualización..."
                   value={busquedaPreview}
                   onChange={(e) => setBusquedaPreview(e.target.value)}
-                  className="px-3 py-1 text-xs bg-white border border-slate-300 rounded-md w-52 font-bold text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-900"
+                  className="px-3 py-1.5 min-h-[34px] text-xs bg-white border border-slate-300 rounded-md w-52 font-bold text-slate-900 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-900"
                 />
 
                 {!auditoriaIA && (
@@ -1107,16 +1221,19 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                     type="button"
                     onClick={() => ejecutarAuditoriaIA(tipo === 'filtros' ? filasFiltros : filasVehiculos)}
                     disabled={auditandoIA}
-                    className="px-3 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 rounded-md text-xs font-bold transition-all shadow-2xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    className="px-3 py-1.5 min-h-[34px] bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 rounded-md text-xs font-bold transition-all shadow-2xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                   >
                     {auditandoIA ? (
                       <>
-                        <div className="h-3.5 w-3.5 border-2 border-indigo-900 border-t-transparent rounded-full animate-spin" />
+                        <div className="h-3.5 w-3.5 border-2 border-indigo-900 border-t-transparent rounded-full animate-spin" aria-hidden="true" />
                         <span>Auditando...</span>
                       </>
                     ) : (
                       <>
-                        <span>✨ Auditar con IA</span>
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                        </svg>
+                        <span>Auditar con IA</span>
                       </>
                     )}
                   </button>
@@ -1129,42 +1246,43 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
               <table className="w-full text-xs text-left">
                 <thead className="bg-slate-50 sticky top-0 border-b border-slate-200">
                   <tr>
-                    <th className="p-2.5 font-bold text-slate-600">Estado</th>
+                    <th scope="col" className="p-2.5 font-bold text-slate-700">Estado</th>
                     {tipo === 'filtros' ? (
                       <>
-                        <th className="p-2.5 font-bold text-slate-600">Código FHL</th>
-                        <th className="p-2.5 font-bold text-slate-600">Equivalencias</th>
-                        <th className="p-2.5 font-bold text-slate-600">Dimensiones</th>
-                        <th className="p-2.5 font-bold text-slate-600">Aplicación</th>
-                        <th className="p-2.5 font-bold text-slate-600 text-right">Precio ($)</th>
+                        <th scope="col" className="p-2.5 font-bold text-slate-700">Código FHL</th>
+                        <th scope="col" className="p-2.5 font-bold text-slate-700">Equivalencias</th>
+                        <th scope="col" className="p-2.5 font-bold text-slate-700">Dimensiones</th>
+                        <th scope="col" className="p-2.5 font-bold text-slate-700">Aplicación</th>
+                        <th scope="col" className="p-2.5 font-bold text-slate-700 text-right">Precio ($)</th>
                         {listasActivas.map((l) => (
-                          <th key={l.id} className="p-2.5 font-bold text-blue-900 text-right whitespace-nowrap">
+                          <th scope="col" key={l.id} className="p-2.5 font-bold text-blue-900 text-right whitespace-nowrap">
                             {l.nombre}
                           </th>
                         ))}
-                        <th className="p-2.5 font-bold text-slate-600 text-center">Visibilidad</th>
+                        <th scope="col" className="p-2.5 font-bold text-slate-700 text-center">Visibilidad</th>
                       </>
                     ) : (
                       <>
-                        <th className="p-2.5 font-bold text-slate-600">Marca</th>
-                        <th className="p-2.5 font-bold text-slate-600">Modelo</th>
-                        <th className="p-2.5 font-bold text-slate-600">Versión</th>
-                        <th className="p-2.5 font-bold text-slate-600">Año</th>
-                        <th className="p-2.5 font-bold text-slate-600">Filtro Asociado</th>
+                        <th scope="col" className="p-2.5 font-bold text-slate-700">Marca</th>
+                        <th scope="col" className="p-2.5 font-bold text-slate-700">Modelo</th>
+                        <th scope="col" className="p-2.5 font-bold text-slate-700">Versión</th>
+                        <th scope="col" className="p-2.5 font-bold text-slate-700">Año</th>
+                        <th scope="col" className="p-2.5 font-bold text-slate-700">Filtro Asociado</th>
                       </>
                     )}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {tipo === 'filtros'
-                    ? listaFiltrosRender.map((f, idx) => {
-                      const alertaFila = alertasPorIndice.get(idx);
+                    ? listaFiltrosRender.map((f) => {
+                      const alertasFila = alertasPorIndice.get(f.rowIndex) || [];
+                      const tieneAlta = alertasFila.some((a) => a.severidad === 'alta');
                       return (
                         <tr
-                          key={idx}
+                          key={f.rowIndex}
                           className={
-                            alertaFila
-                              ? alertaFila.severidad === 'alta'
+                            alertasFila.length > 0
+                              ? tieneAlta
                                 ? 'bg-red-50/70 border-l-4 border-l-red-500'
                                 : 'bg-amber-50/70 border-l-4 border-l-amber-500'
                               : f.tipoAccion === 'nuevo'
@@ -1177,13 +1295,13 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                           }
                         >
                           <td className="p-2.5 font-bold align-top">
-                            {f.tipoAccion === 'nuevo' && <span className="text-green-700">Nuevo</span>}
-                            {f.tipoAccion === 'actualizar' && <span className="text-amber-700">Actualizar</span>}
-                            {f.tipoAccion === 'sin_cambios' && <span className="text-slate-400">Sin cambios</span>}
-                            {f.tipoAccion === 'error' && <span className="text-red-600">{f.errorMsg}</span>}
-                            
-                            {alertaFila && (
-                              <div className="mt-1 px-1.5 py-0.5 bg-red-100 text-red-800 text-[10px] font-semibold rounded border border-red-200 flex items-center gap-1">
+                            {f.tipoAccion === 'nuevo' && <span className="text-green-800">Nuevo</span>}
+                            {f.tipoAccion === 'actualizar' && <span className="text-amber-800">Actualizar</span>}
+                            {f.tipoAccion === 'sin_cambios' && <span className="text-slate-600">Sin cambios</span>}
+                            {f.tipoAccion === 'error' && <span className="text-red-700">{f.errorMsg}</span>}
+
+                            {alertasFila.map((alertaFila, aIdx) => (
+                              <div key={aIdx} className="mt-1 px-1.5 py-0.5 bg-red-100 text-red-900 text-[11px] font-semibold rounded border border-red-200 flex items-center gap-1">
                                 <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
                                   <circle cx="12" cy="12" r="10" />
                                   <line x1="12" y1="8" x2="12" y2="12" />
@@ -1191,7 +1309,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                                 </svg>
                                 <span>Alerta IA: {alertaFila.mensaje}</span>
                               </div>
-                            )}
+                            ))}
                           </td>
                           <td className="p-2.5 font-bold text-blue-900 align-top">{f.codigo_fhl}</td>
                           <td className="p-2.5 text-slate-600 truncate max-w-xs align-top">{f.equivalencias || '—'}</td>
@@ -1204,25 +1322,25 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                             const p = f.preciosListas?.[l.id];
                             return (
                               <td key={l.id} className="p-2.5 text-right font-mono font-bold text-blue-900 align-top">
-                                {p !== undefined && p > 0 ? `$${p.toFixed(2)}` : <span className="text-slate-300 font-normal">—</span>}
+                                {p !== undefined && p > 0 ? `$${p.toFixed(2)}` : <span className="text-slate-500 font-normal">—</span>}
                               </td>
                             );
                           })}
                           <td className="p-2.5 text-center font-bold align-top">
-                            <span className={f.activo !== false ? 'text-green-700' : 'text-slate-400'}>
+                            <span className={f.activo !== false ? 'text-green-800' : 'text-slate-600'}>
                               {f.activo !== false ? 'Visible' : 'Oculto'}
                             </span>
                           </td>
                         </tr>
                       );
                     })
-                    : listaVehiculosRender.map((v, idx) => {
-                      const alertaFila = alertasPorIndice.get(idx);
+                    : listaVehiculosRender.map((v) => {
+                      const alertasFila = alertasPorIndice.get(v.rowIndex) || [];
                       return (
                         <tr
-                          key={idx}
+                          key={v.rowIndex}
                           className={
-                            alertaFila
+                            alertasFila.length > 0
                               ? 'bg-amber-50/70 border-l-4 border-l-amber-500'
                               : v.tipoAccion === 'nuevo'
                               ? 'bg-green-50/40'
@@ -1234,13 +1352,13 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                           }
                         >
                           <td className="p-2.5 font-bold align-top">
-                            {v.tipoAccion === 'nuevo' && <span className="text-green-700">Nuevo</span>}
-                            {v.tipoAccion === 'actualizar' && <span className="text-amber-700">Actualizar Año</span>}
-                            {v.tipoAccion === 'sin_cambios' && <span className="text-slate-400">Sin cambios</span>}
-                            {v.tipoAccion === 'error' && <span className="text-red-600">{v.errorMsg}</span>}
+                            {v.tipoAccion === 'nuevo' && <span className="text-green-800">Nuevo</span>}
+                            {v.tipoAccion === 'actualizar' && <span className="text-amber-800">Actualizar Año</span>}
+                            {v.tipoAccion === 'sin_cambios' && <span className="text-slate-600">Sin cambios</span>}
+                            {v.tipoAccion === 'error' && <span className="text-red-700">{v.errorMsg}</span>}
 
-                            {alertaFila && (
-                              <div className="mt-1 px-1.5 py-0.5 bg-amber-100 text-amber-800 text-[10px] font-semibold rounded border border-amber-200 flex items-center gap-1">
+                            {alertasFila.map((alertaFila, aIdx) => (
+                              <div key={aIdx} className="mt-1 px-1.5 py-0.5 bg-amber-100 text-amber-900 text-[11px] font-semibold rounded border border-amber-200 flex items-center gap-1">
                                 <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
                                   <circle cx="12" cy="12" r="10" />
                                   <line x1="12" y1="8" x2="12" y2="12" />
@@ -1248,9 +1366,9 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                                 </svg>
                                 <span>Alerta IA: {alertaFila.mensaje}</span>
                               </div>
-                            )}
+                            ))}
                           </td>
-                          <td className="p-2.5 font-bold text-slate-800 align-top">{v.marca}</td>
+                          <td className="p-2.5 font-bold text-slate-900 align-top">{v.marca}</td>
                           <td className="p-2.5 text-slate-800 align-top">{v.modelo}</td>
                           <td className="p-2.5 text-slate-600 align-top">{v.version || '—'}</td>
                           <td className="p-2.5 text-slate-600 align-top font-bold">{v.año || '—'}</td>
@@ -1270,7 +1388,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                   <button
                     type="button"
                     onClick={() => setMostrarTodas(true)}
-                    className="text-xs font-bold text-blue-900 bg-blue-50 hover:bg-blue-100 px-3 py-1 rounded border border-blue-200 cursor-pointer"
+                    className="text-xs font-bold text-blue-900 bg-blue-50 hover:bg-blue-100 px-3 py-1.5 min-h-[34px] rounded border border-blue-200 cursor-pointer"
                   >
                     Ver todas las {tipo === 'filtros' ? filasFiltrosVisibles.length : filasVehiculosVisibles.length} filas
                   </button>
@@ -1280,11 +1398,18 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
             {/* Barra de Progreso durante la importación */}
             {importando && (
               <div className="space-y-1 mt-3">
-                <div className="flex justify-between text-xs font-bold text-slate-600">
+                <div className="flex justify-between text-xs font-bold text-slate-700">
                   <span>Guardando y sincronizando con la base de datos...</span>
                   <span>{progreso}%</span>
                 </div>
-                <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden">
+                <div
+                  role="progressbar"
+                  aria-valuenow={progreso}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label="Progreso de importación"
+                  className="w-full bg-slate-100 rounded-full h-2 overflow-hidden"
+                >
                   <div
                     className="bg-blue-900 h-full transition-all duration-200"
                     style={{ width: `${progreso}%` }}
@@ -1299,6 +1424,7 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
         <div className="mt-6 pt-4 border-t border-slate-100 flex items-center justify-between">
           {archivo && !resultadoFinal ? (
             <button
+              type="button"
               onClick={() => {
                 setArchivo(null);
                 setFilasFiltros([]);
@@ -1306,9 +1432,13 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
                 setAuditoriaIA(null);
               }}
               disabled={importando}
-              className="text-xs text-slate-500 hover:text-slate-800 font-semibold cursor-pointer"
+              className="text-xs text-slate-600 hover:text-slate-900 font-semibold cursor-pointer py-1.5 inline-flex items-center gap-1"
             >
-              ← Cambiar archivo
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <line x1="19" y1="12" x2="5" y2="12" />
+                <polyline points="12 19 5 12 12 5" />
+              </svg>
+              <span>Cambiar archivo</span>
             </button>
           ) : (
             <div />
@@ -1316,22 +1446,24 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
 
           <div className="flex items-center gap-2">
             <button
+              type="button"
               onClick={onCerrar}
               disabled={importando}
-              className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer"
+              className="px-4 py-2 min-h-[38px] text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer disabled:opacity-50"
             >
               {resultadoFinal ? 'Cerrar' : 'Cancelar'}
             </button>
 
             {!resultadoFinal && tieneFilasParaImportar && (
               <button
+                type="button"
                 onClick={ejecutarImportacion}
                 disabled={importando}
-                className="px-5 py-2 text-xs font-bold text-white bg-blue-900 hover:bg-blue-800 rounded-md transition-colors shadow flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                className="px-5 py-2 min-h-[38px] text-xs font-bold text-white bg-blue-900 hover:bg-blue-800 rounded-md transition-colors shadow flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
               >
                 {importando ? (
                   <>
-                    <div className="h-3.5 w-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                    <div className="h-3.5 w-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" aria-hidden="true" />
                     <span>Guardando... ({progreso}%)</span>
                   </>
                 ) : (
@@ -1343,6 +1475,6 @@ export default function ImportadorExcel({ tipo, onFinalizado, onCerrar }: Import
         </div>
 
       </div>
-    </div>
+    </AccessibleModal>
   );
 }

@@ -3,10 +3,20 @@ import { firmarToken, COOKIE_NAME } from '@/lib/auth';
 
 export async function POST(request: Request) {
   try {
-    const { username, password } = await request.json();
+    const body = await request.json();
+    const username = typeof body?.username === 'string' ? body.username : '';
+    const password = typeof body?.password === 'string' ? body.password : '';
 
-    const envUser = process.env.ADMIN_USER || 'admin';
-    const envPass = process.env.ADMIN_PASSWORD || 'admin';
+    const envUser = process.env.ADMIN_USER;
+    const envPass = process.env.ADMIN_PASSWORD;
+    const envSecret = process.env.ADMIN_SECRET;
+
+    if (!envUser || !envPass || !envSecret) {
+      return NextResponse.json(
+        { error: 'Credenciales de administración no configuradas en el servidor' },
+        { status: 500 }
+      );
+    }
 
     if (username !== envUser || password !== envPass) {
       return NextResponse.json(

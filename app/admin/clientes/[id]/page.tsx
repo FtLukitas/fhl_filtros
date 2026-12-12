@@ -1,34 +1,64 @@
 'use client';
 
-import { useState, useEffect, useCallback, use, useMemo } from 'react';
+import { Suspense, useState, useEffect, useCallback, use, useMemo, useRef } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { construirUrlQuery, urlActualConQuery, type QueryParamValue } from '@/lib/url-state';
 import { supabase } from '@/lib/supabase';
-import { generarPDF } from '@/lib/generarPDF';
+import { fetchAllRows } from '@/lib/supabase-pagination';
 import { generarResumenCuentaPDF } from '@/lib/generarResumenCuentaPDF';
 import { calcularResumenCuentaCliente } from '@/lib/cuentas-corrientes';
 import { formatearCodigo } from '@/lib/codigos';
-import type { Cliente, Pedido, Pago, Presupuesto, MovimientoSaldo, PrecioCliente, ListaPrecio } from '@/lib/types';
+import type { Cliente, Pedido, Pago, MovimientoSaldo, PrecioCliente, ListaPrecio } from '@/lib/types';
+import AccessibleModal from '@/app/components/AccessibleModal';
+import { useConfirmDialog } from '@/app/components/ConfirmDialog';
 import ModalAjusteSaldo from '../components/ModalAjusteSaldo';
+
+type TabClienteDetalle = 'extracto' | 'pedidos' | 'pagos' | 'saldo' | 'precios';
+
+const TABS_CLIENTE_VALIDOS: TabClienteDetalle[] = ['extracto', 'pedidos', 'pagos', 'saldo', 'precios'];
 
 interface PageProps {
   params: Promise<{ id: string }>;
 }
 
-export default function ClienteDetallePage({ params }: PageProps) {
-  const { id: clienteId } = use(params);
+function ClienteDetalleContenido({ clienteId }: { clienteId: string }) {
   const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const tabParam = searchParams.get('tab') as TabClienteDetalle | null;
+  const tabActivo: TabClienteDetalle =
+    tabParam && TABS_CLIENTE_VALIDOS.includes(tabParam) ? tabParam : 'extracto';
+
+  const navegarQuery = useCallback(
+    (updates: Record<string, QueryParamValue>, mode: 'push' | 'replace' = 'push') => {
+      const actual = urlActualConQuery(pathname, searchParams);
+      const destino = construirUrlQuery(pathname, searchParams, updates);
+      if (destino === actual) return;
+      if (mode === 'replace') router.replace(destino, { scroll: false });
+      else router.push(destino, { scroll: false });
+    },
+    [pathname, router, searchParams]
+  );
+
+  const irATab = useCallback(
+    (t: TabClienteDetalle) => {
+      navegarQuery({ tab: t === 'extracto' ? null : t });
+    },
+    [navegarQuery]
+  );
 
   const [cliente, setCliente] = useState<Cliente | null>(null);
   const [listasPrecios, setListasPrecios] = useState<ListaPrecio[]>([]);
   const [pedidos, setPedidos] = useState<Pedido[]>([]);
   const [pagos, setPagos] = useState<Pago[]>([]);
   const [movimientosSaldo, setMovimientosSaldo] = useState<MovimientoSaldo[]>([]);
-  const [presupuestos, setPresupuestos] = useState<Presupuesto[]>([]);
   const [preciosCliente, setPreciosCliente] = useState<PrecioCliente[]>([]);
   const [cargando, setCargando] = useState(true);
-  const [tabActivo, setTabActivo] = useState<'extracto' | 'pedidos' | 'pagos' | 'saldo' | 'presupuestos' | 'precios'>('extracto');
+  const [errorPagina, setErrorPagina] = useState<string | null>(null);
   const [descargandoResumenPDF, setDescargandoResumenPDF] = useState(false);
+  const tabRefs = useRef<Partial<Record<TabClienteDetalle, HTMLButtonElement | null>>>({});
+  const { confirmar, dialogo } = useConfirmDialog();
 
   // Modal Saldo
   const [modalSaldo, setModalSaldo] = useState(false);
@@ -51,11 +81,13 @@ export default function ClienteDetallePage({ params }: PageProps) {
   const [guardandoCliente, setGuardandoCliente] = useState(false);
   const [errorModal, setErrorModal] = useState<string | null>(null);
 
-  // Estado para nuevo precio
+  // Estado para nuevo precio y catálogo cargado bajo demanda en pestaña precios
   const [nuevoCodigoFhl, setNuevoCodigoFhl] = useState('');
   const [nuevoPrecio, setNuevoPrecio] = useState('');
   const [catalogoFiltros, setCatalogoFiltros] = useState<{ codigo_fhl: string; descripcion_aplicacion: string | null; precio: number | null }[]>([]);
+  const [catalogoCargado, setCatalogoCargado] = useState(false);
   const [guardandoPrecio, setGuardandoPrecio] = useState(false);
+  const [errorPrecio, setErrorPrecio] = useState<string | null>(null);
   const [mensajeOk, setMensajeOk] = useState<string | null>(null);
 
   const notificarOk = (txt: string) => {
@@ -65,22 +97,54 @@ export default function ClienteDetallePage({ params }: PageProps) {
 
   const cargarTodo = useCallback(async () => {
     setCargando(true);
+    setErrorPagina(null);
     try {
-      // 0. Listas de Precios
-      const { data: dbListas } = await supabase
-        .from('listas_precios')
-        .select('*')
-        .eq('activa', true)
-        .eq('eliminado', false);
-      setListasPrecios((dbListas as ListaPrecio[]) || []);
+      const [dbListasRes, dbClienteRes, dbPedidos, dbPagos, dbSaldo, dbPrecios] = await Promise.all([
+        supabase
+          .from('listas_precios')
+          .select('*')
+          .eq('activa', true)
+          .eq('eliminado', false),
+        supabase.from('clientes').select('*').eq('id', clienteId).single(),
+        fetchAllRows<Pedido>('pedidos', {
+          select: '*, items:items_pedido(*)',
+          orderBy: 'created_at',
+          ascending: false,
+          applyFilter: (q) => q.eq('cliente_id', clienteId),
+        }),
+        fetchAllRows<Pago>('pagos', {
+          orderBy: 'fecha',
+          ascending: false,
+          applyFilter: (q) => q.eq('cliente_id', clienteId),
+        }),
+        fetchAllRows<MovimientoSaldo>('movimientos_saldo', {
+          orderBy: 'fecha',
+          ascending: false,
+          applyFilter: (q) => q.eq('cliente_id', clienteId),
+        }),
+        fetchAllRows<PrecioCliente>('precios_cliente', {
+          orderBy: 'codigo_fhl',
+          ascending: true,
+          applyFilter: (q) => q.eq('cliente_id', clienteId),
+        }),
+      ]);
 
-      // 1. Cliente
-      const { data: dbCliente } = await supabase.from('clientes').select('*').eq('id', clienteId).single();
-      if (!dbCliente) {
+      if (dbListasRes.error) throw dbListasRes.error;
+      setListasPrecios((dbListasRes.data as ListaPrecio[]) || []);
+
+      if (dbClienteRes.error) {
+        if (dbClienteRes.error.code === 'PGRST116') {
+          router.push('/admin/clientes');
+          return;
+        }
+        throw dbClienteRes.error;
+      }
+      if (!dbClienteRes.data) {
         router.push('/admin/clientes');
         return;
       }
-      const cl = dbCliente as Cliente;
+
+      const cl = dbClienteRes.data as Cliente;
       setCliente(cl);
       setFormNombre(cl.nombre || '');
       setFormCuit(cl.cuit || '');
@@ -96,63 +160,56 @@ export default function ClienteDetallePage({ params }: PageProps) {
       setFormListaPrecioId(cl.lista_precio_id || '');
       setFormNotas(cl.notas || '');
 
-      // 2. Pedidos con ítems
-      const { data: dbPedidos } = await supabase
-        .from('pedidos')
-        .select('*, items:items_pedido(*)')
-        .eq('cliente_id', clienteId)
-        .order('created_at', { ascending: false });
-      setPedidos((dbPedidos as Pedido[]) || []);
-
-      // 3. Pagos
-      const { data: dbPagos } = await supabase
-        .from('pagos')
-        .select('*')
-        .eq('cliente_id', clienteId)
-        .order('fecha', { ascending: false });
-      setPagos((dbPagos as Pago[]) || []);
-
-      // 4. Movimientos de saldo
-      const { data: dbSaldo } = await supabase
-        .from('movimientos_saldo')
-        .select('*')
-        .eq('cliente_id', clienteId)
-        .order('fecha', { ascending: false });
-      setMovimientosSaldo((dbSaldo as MovimientoSaldo[]) || []);
-
-      // 5. Presupuestos
-      const { data: dbPresupuestos } = await supabase
-        .from('presupuestos')
-        .select('*, items:items_presupuesto(*)')
-        .eq('cliente_id', clienteId)
-        .order('created_at', { ascending: false });
-      setPresupuestos((dbPresupuestos as Presupuesto[]) || []);
-
-      // 6. Precios cliente
-      const { data: dbPrecios } = await supabase
-        .from('precios_cliente')
-        .select('*')
-        .eq('cliente_id', clienteId)
-        .order('codigo_fhl', { ascending: true });
-      setPreciosCliente((dbPrecios as PrecioCliente[]) || []);
-
-      // 7. Catálogo de filtros para autocompletado y validación
-      const { data: dbFiltros } = await supabase
-        .from('Tabla A')
-        .select('codigo_fhl, descripcion_aplicacion, precio')
-        .or('eliminado.is.null,eliminado.eq.false')
-        .order('codigo_fhl', { ascending: true });
-      setCatalogoFiltros(dbFiltros || []);
-    } catch (err) {
+      setPedidos(dbPedidos);
+      setPagos(dbPagos);
+      setMovimientosSaldo(dbSaldo);
+      setPreciosCliente(dbPrecios);
+    } catch (err: unknown) {
       console.error(err);
+      const msg = err instanceof Error ? err.message : 'No se pudieron cargar los datos del cliente.';
+      setErrorPagina(msg);
     } finally {
       setCargando(false);
     }
   }, [clienteId, router]);
 
   useEffect(() => {
-    cargarTodo();
+    let cancelado = false;
+    Promise.resolve().then(() => {
+      if (!cancelado) void cargarTodo();
+    });
+    return () => {
+      cancelado = true;
+    };
   }, [cargarTodo]);
+
+  // Carga diferida de Tabla A al abrir pestaña "Precios Acordados"
+  useEffect(() => {
+    if (tabActivo !== 'precios' || catalogoCargado) return;
+    let cancelado = false;
+
+    fetchAllRows<{ codigo_fhl: string; descripcion_aplicacion: string | null; precio: number | null }>('Tabla A', {
+      select: 'codigo_fhl, descripcion_aplicacion, precio',
+      orderBy: 'codigo_fhl',
+      ascending: true,
+      applyFilter: (q) => q.or('eliminado.is.null,eliminado.eq.false'),
+    })
+      .then((rows) => {
+        if (cancelado) return;
+        setCatalogoFiltros(rows);
+        setCatalogoCargado(true);
+      })
+      .catch((err) => {
+        console.error('Error cargando catálogo para precios acordados:', err);
+        if (!cancelado) {
+          setErrorPrecio('No se pudo cargar el catálogo completo para validar códigos.');
+        }
+      });
+
+    return () => {
+      cancelado = true;
+    };
+  }, [tabActivo, catalogoCargado]);
 
   // Cálculos financieros y extracto unificados mediante el motor contable central (FIFO)
   const resumenCuenta = useMemo(() => {
@@ -186,9 +243,15 @@ export default function ClienteDetallePage({ params }: PageProps) {
 
   // Eliminar un movimiento de saldo individual
   const handleEliminarMovimientoSaldo = async (movId: string) => {
-    if (!confirm('¿Estás seguro de eliminar este registro de saldo? Esta acción recalculará automáticamente el saldo a favor del cliente.')) {
-      return;
-    }
+    const ok = await confirmar({
+      titulo: 'Eliminar movimiento de saldo',
+      mensaje: '¿Estás seguro de eliminar este registro de saldo? Esta acción recalculará automáticamente el saldo a favor del cliente.',
+      confirmarTexto: 'Eliminar movimiento',
+      variante: 'danger',
+    });
+    if (!ok) return;
+
+    setErrorPagina(null);
     try {
       const { error: err } = await supabase
         .from('movimientos_saldo')
@@ -197,9 +260,10 @@ export default function ClienteDetallePage({ params }: PageProps) {
       if (err) throw err;
       notificarOk('Movimiento de saldo eliminado con éxito');
       await cargarTodo();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      alert('Error al eliminar movimiento: ' + (err.message || 'Error desconocido'));
+      const msg = err instanceof Error ? err.message : 'Error desconocido';
+      setErrorPagina(`Error al eliminar movimiento: ${msg}`);
     }
   };
 
@@ -207,8 +271,8 @@ export default function ClienteDetallePage({ params }: PageProps) {
   const handleDescargarResumenPDF = async () => {
     if (!cliente) return;
     setDescargandoResumenPDF(true);
+    setErrorPagina(null);
     try {
-      // Mapear lista de pedidos con deuda y estado FIFO real
       const pedidosParaPDF = pedidosConEstadoFIFO.map((p) => ({
         id: p.id,
         numeroSecuencial: p.numero_secuencial,
@@ -221,7 +285,6 @@ export default function ClienteDetallePage({ params }: PageProps) {
         itemsCount: p.items?.length || 0,
       }));
 
-      // Mapear extracto cronológico (del más antiguo al más reciente para lectura formal)
       const movimientosParaPDF = extracto.map((m) => ({
         id: m.id,
         fecha: m.fecha,
@@ -247,16 +310,18 @@ export default function ClienteDetallePage({ params }: PageProps) {
       });
 
       notificarOk('Resumen de Cuenta PDF descargado con éxito');
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Error al generar resumen PDF:', err);
-      alert('Error al generar el PDF de resumen de cuenta: ' + (err.message || 'Error desconocido'));
+      const msg = err instanceof Error ? err.message : 'Error desconocido';
+      setErrorPagina(`Error al generar el PDF de resumen de cuenta: ${msg}`);
     } finally {
       setDescargandoResumenPDF(false);
     }
   };
 
   // Guardar edición del cliente
-  const handleGuardarCliente = async () => {
+  const handleGuardarCliente = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     if (!formNombre.trim()) {
       setErrorModal('El nombre o razón social es obligatorio');
       return;
@@ -292,9 +357,10 @@ export default function ClienteDetallePage({ params }: PageProps) {
       notificarOk('Datos del cliente actualizados con éxito');
       setModalEditar(false);
       await cargarTodo();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      setErrorModal(err.message || 'Error al actualizar cliente');
+      const msg = err instanceof Error ? err.message : 'Error al actualizar cliente';
+      setErrorModal(msg);
     } finally {
       setGuardandoCliente(false);
     }
@@ -303,16 +369,27 @@ export default function ClienteDetallePage({ params }: PageProps) {
   // Guardar precio personalizado
   const handleGuardarPrecio = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!nuevoCodigoFhl.trim() || !nuevoPrecio) return;
+    setErrorPrecio(null);
+    if (!nuevoCodigoFhl.trim() || nuevoPrecio === '') return;
 
     const codigoUpper = nuevoCodigoFhl.trim().toUpperCase();
     const precioNum = parseFloat(nuevoPrecio);
 
-    // Validar que el código exista en el catálogo de Tabla A para evitar errores de tipeo
-    const existeEnCatalogo = catalogoFiltros.some((f) => f.codigo_fhl.trim().toUpperCase() === codigoUpper);
-    if (!existeEnCatalogo) {
-      alert(`El código "${codigoUpper}" no existe en el catálogo de filtros FHL. Verificá que esté bien escrito o seleccionalo del autocompletado.`);
+    if (!Number.isFinite(precioNum) || precioNum < 0) {
+      setErrorPrecio('Ingresá un precio válido mayor o igual a 0.');
       return;
+    }
+
+    if (catalogoCargado) {
+      const existeEnCatalogo = catalogoFiltros.some(
+        (f) => f.codigo_fhl.trim().toUpperCase() === codigoUpper
+      );
+      if (!existeEnCatalogo) {
+        setErrorPrecio(
+          `El código "${codigoUpper}" no existe en el catálogo de filtros FHL. Verificá que esté bien escrito o seleccionalo del listado.`
+        );
+        return;
+      }
     }
 
     setGuardandoPrecio(true);
@@ -328,14 +405,16 @@ export default function ClienteDetallePage({ params }: PageProps) {
         { onConflict: 'cliente_id,codigo_fhl' }
       );
 
-      if (!error) {
-        notificarOk(`Precio para ${codigoUpper} guardado`);
-        setNuevoCodigoFhl('');
-        setNuevoPrecio('');
-        cargarTodo();
-      }
-    } catch (err) {
+      if (error) throw error;
+
+      notificarOk(`Precio para ${codigoUpper} guardado`);
+      setNuevoCodigoFhl('');
+      setNuevoPrecio('');
+      await cargarTodo();
+    } catch (err: unknown) {
       console.error(err);
+      const msg = err instanceof Error ? err.message : 'Error al guardar el precio especial.';
+      setErrorPrecio(msg);
     } finally {
       setGuardandoPrecio(false);
     }
@@ -343,141 +422,159 @@ export default function ClienteDetallePage({ params }: PageProps) {
 
   // Eliminar precio personalizado
   const handleEliminarPrecio = async (id: number, codigo: string) => {
-    if (!confirm(`¿Eliminar precio especial de ${codigo}?`)) return;
+    const ok = await confirmar({
+      titulo: 'Eliminar precio especial',
+      mensaje: `¿Eliminar precio especial de ${codigo}?`,
+      confirmarTexto: 'Eliminar precio',
+      variante: 'danger',
+    });
+    if (!ok) return;
+
+    setErrorPrecio(null);
     const { error } = await supabase.from('precios_cliente').delete().eq('id', id);
-    if (!error) {
-      notificarOk(`Precio para ${codigo} eliminado`);
-      cargarTodo();
+    if (error) {
+      setErrorPrecio(`Error al eliminar precio especial: ${error.message}`);
+      return;
     }
+    notificarOk(`Precio para ${codigo} eliminado`);
+    await cargarTodo();
   };
 
   // Papelera y Eliminación Permanente de Cliente
   const handleSoftDelete = async () => {
     if (!cliente) return;
-    if (!confirm(`¿Mover a papelera el cliente "${cliente.nombre}"?`)) return;
+    const ok = await confirmar({
+      titulo: 'Mover cliente a papelera',
+      mensaje: `¿Mover a papelera el cliente "${cliente.nombre}"?`,
+      confirmarTexto: 'Mover a papelera',
+      variante: 'danger',
+    });
+    if (!ok) return;
+
+    setErrorPagina(null);
     const { error } = await supabase.from('clientes').update({ eliminado: true }).eq('id', cliente.id);
-    if (!error) {
-      notificarOk('Cliente movido a la papelera');
-      await cargarTodo();
+    if (error) {
+      setErrorPagina(`No se pudo mover a papelera: ${error.message}`);
+      return;
     }
+    notificarOk('Cliente movido a la papelera');
+    await cargarTodo();
   };
 
   const handleRestaurar = async () => {
     if (!cliente) return;
+    setErrorPagina(null);
     const { error } = await supabase.from('clientes').update({ eliminado: false }).eq('id', cliente.id);
-    if (!error) {
-      notificarOk('Cliente restaurado con éxito');
-      await cargarTodo();
+    if (error) {
+      setErrorPagina(`No se pudo restaurar el cliente: ${error.message}`);
+      return;
     }
+    notificarOk('Cliente restaurado con éxito');
+    await cargarTodo();
   };
 
   const handleEliminarPermanente = async () => {
     if (!cliente) return;
-    if (!confirm(`ATENCIÓN: ¿Eliminar PERMANENTEMENTE de la base de datos al cliente "${cliente.nombre}"?\n\nEsta acción NO se puede deshacer. Se borrarán definitivamente sus precios asignados, movimientos de saldo y pedidos asociados.`)) return;
+    const ok = await confirmar({
+      titulo: 'Eliminar cliente permanentemente',
+      mensaje: `ATENCIÓN: ¿Eliminar PERMANENTEMENTE de la base de datos al cliente "${cliente.nombre}"? Esta acción NO se puede deshacer. Se borrarán definitivamente sus precios asignados, movimientos de saldo y pedidos asociados.`,
+      confirmarTexto: 'Eliminar definitivo',
+      variante: 'danger',
+    });
+    if (!ok) return;
 
+    setErrorPagina(null);
     try {
       setCargando(true);
-      await supabase.from('precios_cliente').delete().eq('cliente_id', cliente.id);
-      await supabase.from('movimientos_saldo').delete().eq('cliente_id', cliente.id);
-      await supabase.from('pagos').delete().eq('cliente_id', cliente.id);
+      const { error: e1 } = await supabase.from('precios_cliente').delete().eq('cliente_id', cliente.id);
+      if (e1) throw e1;
+      const { error: e2 } = await supabase.from('movimientos_saldo').delete().eq('cliente_id', cliente.id);
+      if (e2) throw e2;
+      const { error: e3 } = await supabase.from('pagos').delete().eq('cliente_id', cliente.id);
+      if (e3) throw e3;
 
-      const { data: peds } = await supabase.from('pedidos').select('id').eq('cliente_id', cliente.id);
+      const { data: peds, error: e4 } = await supabase.from('pedidos').select('id').eq('cliente_id', cliente.id);
+      if (e4) throw e4;
       if (peds && peds.length > 0) {
         const pedIds = peds.map((p) => p.id);
-        await supabase.from('items_pedido').delete().in('pedido_id', pedIds);
-        await supabase.from('pedidos').delete().eq('cliente_id', cliente.id);
+        const { error: e5 } = await supabase.from('items_pedido').delete().in('pedido_id', pedIds);
+        if (e5) throw e5;
+        const { error: e6 } = await supabase.from('pedidos').delete().eq('cliente_id', cliente.id);
+        if (e6) throw e6;
       }
 
       const { error } = await supabase.from('clientes').delete().eq('id', cliente.id);
       if (error) throw error;
 
       router.push('/admin/clientes');
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Error al eliminar cliente permanentemente:', err);
-      alert(`Error al eliminar cliente: ${err.message || 'Error desconocido'}`);
+      const msg = err instanceof Error ? err.message : 'Error desconocido';
+      setErrorPagina(`Error al eliminar cliente: ${msg}`);
       setCargando(false);
     }
   };
 
-  // Descargar PDF de presupuesto
-  const handleDescargarPDF = (pr: Presupuesto) => {
-    if (!cliente) return;
-    const itemsFormateados = (pr.items || []).map((it) => ({
-      id: it.id.toString(),
-      codigo_fhl: it.codigo_fhl,
-      cantidad: it.cantidad,
-      precioUnitario: Number(it.precio_unitario || 0),
-    }));
+  const tabsLista: { id: TabClienteDetalle; label: string }[] = [
+    { id: 'extracto', label: `Extracto de Cuenta (${extractoCuenta.length})` },
+    { id: 'pedidos', label: `Historial de Pedidos (${pedidos.length})` },
+    { id: 'pagos', label: `Pagos Realizados (${pagos.length})` },
+    { id: 'saldo', label: `Ajustes Manuales (${movimientosSaldo.length})` },
+    { id: 'precios', label: `Precios Acordados (${preciosCliente.length})` },
+  ];
 
-    generarPDF({
-      cliente,
-      items: itemsFormateados,
-      observaciones: pr.observaciones || '',
-      numeroPresupuesto: formatearCodigo(pr.numero_secuencial, pr.created_at),
-      validezDias: pr.validez_dias || 30,
-      fechaCreacion: pr.created_at,
-      pedidoId: pr.pedido_id || pr.id,
-    });
-  };
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, currentIdx: number) => {
+    let nextIdx: number | null = null;
+    if (e.key === 'ArrowRight') nextIdx = (currentIdx + 1) % tabsLista.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (currentIdx - 1 + tabsLista.length) % tabsLista.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabsLista.length - 1;
 
-  // Convertir presupuesto a pedido
-  const handleConvertirPresupuesto = async (pr: Presupuesto) => {
-    if (!confirm(`¿Convertir presupuesto #${formatearCodigo(pr.numero_secuencial, pr.created_at)} en un pedido formal?`)) return;
-
-    try {
-      // 1. Crear Pedido
-      const { data: nuevoPedido, error: errPed } = await supabase
-        .from('pedidos')
-        .insert({
-          cliente_id: clienteId,
-          presupuesto_id: pr.id,
-          estado: 'pendiente',
-          total: pr.total,
-          observaciones: pr.observaciones,
-        })
-        .select()
-        .single();
-
-      if (errPed || !nuevoPedido) throw errPed;
-
-      // 2. Insertar ítems
-      if (pr.items && pr.items.length > 0) {
-        const itemsAInsertar = pr.items.map((it) => ({
-          pedido_id: nuevoPedido.id,
-          codigo_fhl: it.codigo_fhl,
-          cantidad: it.cantidad,
-          precio_unitario: it.precio_unitario,
-        }));
-        await supabase.from('items_pedido').insert(itemsAInsertar);
-      }
-
-      // 3. Marcar presupuesto como convertido
-      await supabase.from('presupuestos').update({ estado: 'convertido', pedido_id: nuevoPedido.id }).eq('id', pr.id);
-
-      notificarOk('Presupuesto convertido a pedido con éxito');
-      router.push(`/admin/pedidos/${nuevoPedido.id}`);
-    } catch (err: any) {
-      console.error(err);
-      alert('Error al convertir presupuesto: ' + err.message);
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const targetTab = tabsLista[nextIdx];
+      irATab(targetTab.id);
+      tabRefs.current[targetTab.id]?.focus();
     }
   };
 
   if (cargando && !cliente) {
     return (
       <div className="py-20 flex flex-col items-center justify-center gap-3">
-        <div className="h-8 w-8 border-[3px] border-blue-900 border-t-transparent rounded-full animate-spin" />
-        <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">
+        <div className="h-8 w-8 border-[3px] border-blue-900 border-t-transparent rounded-full animate-spin" aria-hidden="true" />
+        <p className="text-xs font-bold text-slate-600 uppercase tracking-wider">
           Cargando ficha del cliente...
         </p>
       </div>
     );
   }
 
-  if (!cliente) return null;
+  if (!cliente) {
+    return (
+      <div className="bg-white rounded-xl border border-red-200 p-8 text-center space-y-4 max-w-lg mx-auto my-12" role="alert">
+        <h1 className="text-base font-black text-red-700">No se pudo cargar la ficha</h1>
+        <p className="text-xs text-slate-600">{errorPagina || 'Cliente no disponible.'}</p>
+        <div className="flex justify-center gap-2">
+          <Link
+            href="/admin/clientes"
+            className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-bold"
+          >
+            Volver a Clientes
+          </Link>
+          <button
+            type="button"
+            onClick={cargarTodo}
+            className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-lg text-xs font-bold cursor-pointer"
+          >
+            Reintentar
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
-      
       {/* Banner de Cliente en Papelera */}
       {cliente.eliminado && (
         <div className="p-4 bg-amber-50 border border-amber-300 rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-amber-900">
@@ -492,14 +589,16 @@ export default function ClienteDetallePage({ params }: PageProps) {
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
+              type="button"
               onClick={handleRestaurar}
-              className="px-3 py-1.5 bg-green-700 hover:bg-green-800 text-white rounded-md text-xs font-bold transition-colors cursor-pointer"
+              className="px-3 py-1.5 min-h-[36px] bg-green-700 hover:bg-green-800 text-white rounded-md text-xs font-bold transition-colors cursor-pointer"
             >
               Restaurar Cliente
             </button>
             <button
+              type="button"
               onClick={handleEliminarPermanente}
-              className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-md text-xs font-bold transition-colors cursor-pointer"
+              className="px-3 py-1.5 min-h-[36px] bg-red-700 hover:bg-red-800 text-white rounded-md text-xs font-bold transition-colors cursor-pointer"
             >
               Eliminar Definitivo
             </button>
@@ -507,11 +606,24 @@ export default function ClienteDetallePage({ params }: PageProps) {
         </div>
       )}
 
+      {errorPagina && (
+        <div role="alert" className="bg-red-50 border border-red-200 text-red-800 rounded-md px-4 py-3 text-xs font-semibold flex items-center justify-between gap-2">
+          <span>{errorPagina}</span>
+          <button
+            type="button"
+            onClick={() => setErrorPagina(null)}
+            className="font-bold text-red-900 hover:underline cursor-pointer shrink-0"
+          >
+            Cerrar
+          </button>
+        </div>
+      )}
+
       {/* Botón Volver & Encabezado */}
       <div>
         <Link
           href="/admin/clientes"
-          className="text-xs font-bold text-slate-500 hover:text-blue-900 transition-colors inline-flex items-center gap-1.5 mb-2"
+          className="text-xs font-bold text-slate-600 hover:text-blue-900 transition-colors inline-flex items-center gap-1.5 mb-2 min-h-[36px]"
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
             <path d="M15 18l-6-6 6-6" />
@@ -522,16 +634,16 @@ export default function ClienteDetallePage({ params }: PageProps) {
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <div className="flex items-center gap-2 flex-wrap mb-1">
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-900 border border-blue-100">
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-900 border border-blue-100">
                 {cliente.tipo_cliente || 'Mayorista'}
               </span>
               {cliente.condicion_iva && (
-                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-600">
+                <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-700">
                   {cliente.condicion_iva}
                 </span>
               )}
               {cliente.plazo_pago && (
-                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-100">
+                <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-100">
                   Plazo: {cliente.plazo_pago}
                 </span>
               )}
@@ -539,20 +651,20 @@ export default function ClienteDetallePage({ params }: PageProps) {
                 const lp = listasPrecios.find((l) => l.id === cliente.lista_precio_id);
                 if (!lp) return null;
                 return (
-                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                  <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
                     {lp.nombre} ({lp.porcentaje === 0 ? 'Base' : `${lp.porcentaje}%`})
                   </span>
                 );
               })()}
             </div>
 
-            <h2 className="text-2xl font-black text-slate-900 tracking-tight">
+            <h1 className="text-2xl font-black text-slate-900 tracking-tight">
               {cliente.nombre}
-            </h2>
-            <div className="flex items-center gap-3 text-xs text-slate-500 mt-1 flex-wrap">
+            </h1>
+            <div className="flex items-center gap-3 text-xs text-slate-600 mt-1 flex-wrap">
               {cliente.cuit && <span className="font-mono font-semibold">CUIT: {cliente.cuit}</span>}
               {cliente.descuento_predeterminado ? (
-                <span className="font-bold text-green-700 bg-green-50 px-2 py-0.5 rounded">
+                <span className="font-bold text-green-800 bg-green-50 px-2 py-0.5 rounded">
                   {cliente.descuento_predeterminado}% Descuento Base
                 </span>
               ) : null}
@@ -562,8 +674,9 @@ export default function ClienteDetallePage({ params }: PageProps) {
 
           <div className="flex items-center gap-2 flex-wrap">
             <button
+              type="button"
               onClick={() => setModalSaldo(true)}
-              className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 px-3.5 py-2 rounded-md text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+              className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 px-3.5 py-2 min-h-[38px] rounded-md text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
             >
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                 <rect x="2" y="4" width="20" height="16" rx="2" />
@@ -577,12 +690,12 @@ export default function ClienteDetallePage({ params }: PageProps) {
               type="button"
               onClick={handleDescargarResumenPDF}
               disabled={descargandoResumenPDF}
-              className="bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 px-3.5 py-2 rounded-md text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 px-3.5 py-2 min-h-[38px] rounded-md text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               title="Descargar Estado / Resumen de Cuenta en PDF"
             >
               {descargandoResumenPDF ? (
                 <>
-                  <div className="h-3.5 w-3.5 border-2 border-slate-700 border-t-transparent rounded-full animate-spin" />
+                  <div className="h-3.5 w-3.5 border-2 border-slate-700 border-t-transparent rounded-full animate-spin" aria-hidden="true" />
                   <span>Generando PDF...</span>
                 </>
               ) : (
@@ -599,8 +712,9 @@ export default function ClienteDetallePage({ params }: PageProps) {
             </button>
 
             <button
+              type="button"
               onClick={() => setModalEditar(true)}
-              className="bg-slate-100 hover:bg-slate-200 text-slate-800 px-3.5 py-2 rounded-md text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+              className="bg-slate-100 hover:bg-slate-200 text-slate-800 px-3.5 py-2 min-h-[38px] rounded-md text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
             >
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                 <path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7" />
@@ -611,7 +725,7 @@ export default function ClienteDetallePage({ params }: PageProps) {
 
             <Link
               href={`/admin/facturador?clienteId=${cliente.id}`}
-              className="bg-blue-900 hover:bg-blue-800 text-white px-4 py-2 rounded-md text-xs font-bold transition-all shadow-sm flex items-center gap-1.5"
+              className="bg-blue-900 hover:bg-blue-800 text-white px-4 py-2 min-h-[38px] rounded-md text-xs font-bold transition-all shadow-sm flex items-center gap-1.5"
             >
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
                 <line x1="12" y1="5" x2="12" y2="19" />
@@ -623,8 +737,9 @@ export default function ClienteDetallePage({ params }: PageProps) {
             {/* Mover a papelera si está activo */}
             {!cliente.eliminado && (
               <button
+                type="button"
                 onClick={handleSoftDelete}
-                className="text-slate-400 hover:text-red-600 p-2 rounded-md hover:bg-red-50 border border-slate-200 transition-colors cursor-pointer"
+                className="text-slate-600 hover:text-red-700 p-2 min-w-[38px] min-h-[38px] inline-flex items-center justify-center rounded-md hover:bg-red-50 border border-slate-200 transition-colors cursor-pointer"
                 title="Mover cliente a papelera"
                 aria-label="Mover cliente a papelera"
               >
@@ -639,8 +754,8 @@ export default function ClienteDetallePage({ params }: PageProps) {
       </div>
 
       {mensajeOk && (
-        <div className="p-3 bg-green-50 border border-green-200 rounded-md text-green-800 text-xs font-bold flex items-center gap-2">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+        <div role="status" className="p-3 bg-green-50 border border-green-200 rounded-md text-green-800 text-xs font-bold flex items-center gap-2">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
             <polyline points="20 6 9 17 4 12" />
           </svg>
           <span>{mensajeOk}</span>
@@ -650,7 +765,7 @@ export default function ClienteDetallePage({ params }: PageProps) {
       {/* Bloque de Contacto, Ubicación y Observaciones */}
       <div className="bg-white rounded-lg p-4 border border-slate-200 shadow-sm grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
         <div>
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
             Contacto Directo
           </span>
           <div className="space-y-1">
@@ -667,7 +782,7 @@ export default function ClienteDetallePage({ params }: PageProps) {
                 </a>
               </div>
             ) : (
-              <span className="text-slate-400">Sin teléfono registrado</span>
+              <span className="text-slate-600">Sin teléfono registrado</span>
             )}
             {cliente.email ? (
               <div className="flex items-center gap-2 truncate">
@@ -677,13 +792,13 @@ export default function ClienteDetallePage({ params }: PageProps) {
                 </a>
               </div>
             ) : (
-              <span className="text-slate-400 block">Sin email registrado</span>
+              <span className="text-slate-600 block">Sin email registrado</span>
             )}
           </div>
         </div>
 
         <div>
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
             Domicilio Comercial
           </span>
           <p className="text-slate-700 font-medium leading-relaxed">
@@ -692,7 +807,7 @@ export default function ClienteDetallePage({ params }: PageProps) {
         </div>
 
         <div>
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
             Notas u Observaciones
           </span>
           <p className="text-slate-600 italic leading-relaxed whitespace-pre-wrap">
@@ -702,8 +817,7 @@ export default function ClienteDetallePage({ params }: PageProps) {
       </div>
 
       {/* Tarjetas de Resumen Financiero */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Saldo Neto de Cuenta */}
         <div
           className={`p-4 rounded-lg border shadow-sm flex flex-col justify-between ${
@@ -716,17 +830,17 @@ export default function ClienteDetallePage({ params }: PageProps) {
         >
           <div>
             <div className="flex items-center justify-between mb-1">
-              <span className="text-[10px] font-bold uppercase tracking-wider block opacity-75">
-                {saldoNeto < 0 ? '⚠️ Saldo Deudor' : saldoNeto > 0 ? '✓ Saldo a Favor' : 'Saldo de Cuenta'}
+              <span className="text-[11px] font-bold uppercase tracking-wider block text-slate-700">
+                {saldoNeto < 0 ? 'Saldo Deudor' : saldoNeto > 0 ? 'Saldo a Favor' : 'Saldo de Cuenta'}
               </span>
               <button
                 type="button"
                 onClick={() => setModalSaldo(true)}
-                className={`text-[11px] font-bold px-2 py-0.5 rounded transition-colors cursor-pointer flex items-center gap-1 ${
+                className={`text-[11px] font-bold px-2.5 py-1 min-h-[32px] rounded transition-colors cursor-pointer flex items-center gap-1 ${
                   saldoNeto < 0
-                    ? 'bg-red-100 text-red-800 hover:bg-red-200'
+                    ? 'bg-red-100 text-red-900 hover:bg-red-200'
                     : saldoNeto > 0
-                    ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
+                    ? 'bg-emerald-100 text-emerald-900 hover:bg-emerald-200'
                     : 'bg-blue-50 text-blue-900 hover:bg-blue-100'
                 }`}
                 title="Ajustar saldo o registrar movimiento"
@@ -736,7 +850,7 @@ export default function ClienteDetallePage({ params }: PageProps) {
             </div>
             <span
               className={`text-2xl font-black font-mono block ${
-                saldoNeto < 0 ? 'text-red-600' : saldoNeto > 0 ? 'text-emerald-700' : 'text-slate-800'
+                saldoNeto < 0 ? 'text-red-700' : saldoNeto > 0 ? 'text-emerald-700' : 'text-slate-800'
               }`}
             >
               {saldoNeto < 0
@@ -746,7 +860,7 @@ export default function ClienteDetallePage({ params }: PageProps) {
                 : '$0,00'}
             </span>
           </div>
-          <span className="text-[11px] text-slate-500 block mt-1">
+          <span className="text-[11px] text-slate-600 block mt-1">
             {saldoNeto < 0
               ? 'Deuda total acumulada'
               : saldoNeto > 0
@@ -757,13 +871,13 @@ export default function ClienteDetallePage({ params }: PageProps) {
 
         {/* Total Comprado */}
         <div className="bg-white rounded-lg p-4 border border-slate-200 shadow-sm">
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
             Total Comprado (Histórico)
           </span>
           <span className="text-xl font-black text-slate-900 font-mono">
             ${totalComprado.toLocaleString('es-AR', { minimumFractionDigits: 2 })}
           </span>
-          <span className="text-[11px] text-slate-400 block mt-1">
+          <span className="text-[11px] text-slate-600 block mt-1">
             {pedidos.filter((p) => !p.eliminado && p.estado !== 'cancelado').length} pedido(s)
             {totalCargosManuales > 0 ? ` + $${totalCargosManuales.toLocaleString('es-AR', { minimumFractionDigits: 2 })} saldo ant.` : ' confirmados/entregados'}
           </span>
@@ -771,121 +885,81 @@ export default function ClienteDetallePage({ params }: PageProps) {
 
         {/* Total Pagado */}
         <div className="bg-white rounded-lg p-4 border border-slate-200 shadow-sm">
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
             Total Fondos Ingresados
           </span>
           <span className="text-xl font-black text-emerald-700 font-mono">
             ${totalPagado.toLocaleString('es-AR', { minimumFractionDigits: 2 })}
           </span>
-          <span className="text-[11px] text-slate-400 block mt-1">
+          <span className="text-[11px] text-slate-600 block mt-1">
             Pagos externos y anticipos del cliente
           </span>
         </div>
 
         {/* Tarifa Asignada */}
         <div className="bg-white rounded-lg p-4 border border-slate-200 shadow-sm">
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
             Tarifa Asignada
           </span>
           <span className="text-base font-black text-blue-900 block truncate">
             {listasPrecios.find((l) => l.id === cliente.lista_precio_id)?.nombre || 'Mayorista 1 (Predet.)'}
           </span>
-          <span className="text-[11px] text-slate-400 block mt-1">
+          <span className="text-[11px] text-slate-600 block mt-1">
             {preciosCliente.length} precios especiales pactados
           </span>
         </div>
-
       </div>
 
       {/* Selector de Pestañas */}
       <div className="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden">
         <div className="flex border-b border-slate-200 overflow-x-auto bg-slate-50/50" role="tablist" aria-label="Secciones del perfil del cliente">
-          <button
-            role="tab"
-            aria-selected={tabActivo === 'extracto'}
-            aria-controls="tab-content-extracto"
-            id="tab-extracto"
-            onClick={() => setTabActivo('extracto')}
-            className={`px-4 py-3 text-xs font-bold transition-all border-b-2 whitespace-nowrap cursor-pointer ${
-              tabActivo === 'extracto'
-                ? 'border-blue-900 text-blue-900 bg-white'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            Extracto de Cuenta ({extractoCuenta.length})
-          </button>
-          <button
-            role="tab"
-            aria-selected={tabActivo === 'pedidos'}
-            aria-controls="tab-content-pedidos"
-            id="tab-pedidos"
-            onClick={() => setTabActivo('pedidos')}
-            className={`px-4 py-3 text-xs font-bold transition-all border-b-2 whitespace-nowrap cursor-pointer ${
-              tabActivo === 'pedidos'
-                ? 'border-blue-900 text-blue-900 bg-white'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            Historial de Pedidos ({pedidos.length})
-          </button>
-          <button
-            role="tab"
-            aria-selected={tabActivo === 'pagos'}
-            aria-controls="tab-content-pagos"
-            id="tab-pagos"
-            onClick={() => setTabActivo('pagos')}
-            className={`px-4 py-3 text-xs font-bold transition-all border-b-2 whitespace-nowrap cursor-pointer ${
-              tabActivo === 'pagos'
-                ? 'border-blue-900 text-blue-900 bg-white'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            Pagos Realizados ({pagos.length})
-          </button>
-          <button
-            role="tab"
-            aria-selected={tabActivo === 'saldo'}
-            aria-controls="tab-content-saldo"
-            id="tab-saldo"
-            onClick={() => setTabActivo('saldo')}
-            className={`px-4 py-3 text-xs font-bold transition-all border-b-2 whitespace-nowrap cursor-pointer ${
-              tabActivo === 'saldo'
-                ? 'border-blue-900 text-blue-900 bg-white'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            Ajustes Manuales ({movimientosSaldo.length})
-          </button>
-          <button
-            role="tab"
-            aria-selected={tabActivo === 'precios'}
-            aria-controls="tab-content-precios"
-            id="tab-precios"
-            onClick={() => setTabActivo('precios')}
-            className={`px-4 py-3 text-xs font-bold transition-all border-b-2 whitespace-nowrap cursor-pointer ${
-              tabActivo === 'precios'
-                ? 'border-blue-900 text-blue-900 bg-white'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            Precios Acordados ({preciosCliente.length})
-          </button>
+          {tabsLista.map((t, idx) => {
+            const activo = tabActivo === t.id;
+            return (
+              <button
+                key={t.id}
+                ref={(el) => {
+                  tabRefs.current[t.id] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={activo}
+                aria-controls={`tab-content-${t.id}`}
+                id={`tab-${t.id}`}
+                tabIndex={activo ? 0 : -1}
+                onClick={() => irATab(t.id)}
+                onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                className={`px-4 py-3 min-h-[44px] text-xs font-bold transition-all border-b-2 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                  activo
+                    ? 'border-blue-900 text-blue-900 bg-white'
+                    : 'border-transparent text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {t.label}
+              </button>
+            );
+          })}
         </div>
 
-        <div className="p-5">
-
+        <div
+          role="tabpanel"
+          id={`tab-content-${tabActivo}`}
+          aria-labelledby={`tab-${tabActivo}`}
+          tabIndex={0}
+          className="p-5 focus:outline-none"
+        >
           {/* TAB 0: EXTRACTO DE CUENTA CORRIENTE (UNIFICADO) */}
           {tabActivo === 'extracto' && (
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-3 flex-wrap">
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-600">
                   Historial cronológico de cargos, cobranzas y compensaciones aplicadas a la cuenta.
                 </p>
                 <button
                   type="button"
                   onClick={handleDescargarResumenPDF}
                   disabled={descargandoResumenPDF}
-                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 rounded-md text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="px-3 py-1.5 min-h-[36px] bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 rounded-md text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   title="Descargar Resumen Completo en PDF"
                 >
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -899,26 +973,26 @@ export default function ClienteDetallePage({ params }: PageProps) {
               </div>
 
               {extractoCuenta.length === 0 ? (
-                <p className="text-xs text-slate-400 italic text-center py-8">
+                <p className="text-xs text-slate-600 italic text-center py-8">
                   Este cliente no tiene movimientos de cuenta registrados todavía.
                 </p>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs text-left">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase tracking-wider">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase tracking-wider text-[11px]">
                       <tr>
-                        <th className="p-3">Fecha</th>
-                        <th className="p-3">Concepto / Comprobante</th>
-                        <th className="p-3">Tipo</th>
-                        <th className="p-3 text-right">Compras / Cargos (-)</th>
-                        <th className="p-3 text-right">Pagos / Abonos (+)</th>
-                        <th className="p-3 text-right">Saldo Acumulado</th>
+                        <th scope="col" className="p-3">Fecha</th>
+                        <th scope="col" className="p-3">Concepto / Comprobante</th>
+                        <th scope="col" className="p-3">Tipo</th>
+                        <th scope="col" className="p-3 text-right">Compras / Cargos (-)</th>
+                        <th scope="col" className="p-3 text-right">Pagos / Abonos (+)</th>
+                        <th scope="col" className="p-3 text-right">Saldo Acumulado</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {extractoCuenta.map((mov) => (
                         <tr key={mov.id} className="hover:bg-slate-50/60 transition-colors">
-                          <td className="p-3 font-mono text-slate-600 whitespace-nowrap">
+                          <td className="p-3 font-mono text-slate-700 whitespace-nowrap">
                             {new Date(mov.fecha).toLocaleDateString('es-AR', {
                               day: '2-digit',
                               month: '2-digit',
@@ -935,14 +1009,14 @@ export default function ClienteDetallePage({ params }: PageProps) {
                               {mov.tipo === 'pedido' && mov.referenciaId && (
                                 <Link
                                   href={`/admin/pedidos/${mov.referenciaId}`}
-                                  className="text-[10px] text-blue-900 hover:underline font-bold"
+                                  className="text-[11px] text-blue-900 hover:underline font-bold"
                                 >
                                   [Ver Pedido]
                                 </Link>
                               )}
                             </div>
                             {mov.subtitulo && (
-                              <span className="text-[11px] text-slate-500 block">
+                              <span className="text-[11px] text-slate-600 block">
                                 {mov.subtitulo}
                               </span>
                             )}
@@ -950,27 +1024,27 @@ export default function ClienteDetallePage({ params }: PageProps) {
                           <td className="p-3">
                             {mov.tipo === 'pedido' ? (
                               <span
-                                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase inline-block ${
+                                className={`px-2 py-0.5 rounded text-[11px] font-bold uppercase inline-block ${
                                   mov.estadoPago === 'saldado'
-                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                                     : mov.estadoPago === 'parcial'
-                                    ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                                    : 'bg-red-50 text-red-700 border border-red-200'
+                                    ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                    : 'bg-red-50 text-red-800 border border-red-200'
                                 }`}
                               >
                                 {mov.estadoPago ? mov.estadoPago.toUpperCase() : 'IMPAGO'}
                               </span>
                             ) : mov.tipo === 'pago' ? (
-                              <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase inline-block bg-emerald-100 text-emerald-800">
+                              <span className="px-2 py-0.5 rounded text-[11px] font-bold uppercase inline-block bg-emerald-100 text-emerald-800">
                                 {mov.badge || 'PAGO'}
                               </span>
                             ) : (
-                              <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase inline-block bg-blue-100 text-blue-800 border border-blue-200">
+                              <span className="px-2 py-0.5 rounded text-[11px] font-bold uppercase inline-block bg-blue-100 text-blue-900 border border-blue-200">
                                 {mov.badge || 'SALDO ANT.'}
                               </span>
                             )}
                           </td>
-                          <td className="p-3 text-right font-mono font-bold text-red-600">
+                          <td className="p-3 text-right font-mono font-bold text-red-700">
                             {mov.debito > 0 ? `-$${mov.debito.toLocaleString('es-AR', { minimumFractionDigits: 2 })}` : '—'}
                           </td>
                           <td className="p-3 text-right font-mono font-bold text-emerald-700">
@@ -984,10 +1058,10 @@ export default function ClienteDetallePage({ params }: PageProps) {
                             <span
                               className={
                                 mov.saldoAcumulado < 0
-                                  ? 'text-red-600'
+                                  ? 'text-red-700'
                                   : mov.saldoAcumulado > 0
                                   ? 'text-emerald-700'
-                                  : 'text-slate-600'
+                                  : 'text-slate-700'
                               }
                             >
                               {mov.saldoAcumulado < 0
@@ -1010,21 +1084,21 @@ export default function ClienteDetallePage({ params }: PageProps) {
           {tabActivo === 'pedidos' && (
             <div>
               {pedidos.length === 0 ? (
-                <p className="text-xs text-slate-400 italic text-center py-8">
+                <p className="text-xs text-slate-600 italic text-center py-8">
                   Este cliente no tiene pedidos registrados todavía.
                 </p>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs text-left">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase tracking-wider">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase tracking-wider text-[11px]">
                       <tr>
-                        <th className="p-3">ID / Fecha</th>
-                        <th className="p-3">Estado</th>
-                        <th className="p-3">Ítems</th>
-                        <th className="p-3 text-right">Total</th>
-                        <th className="p-3 text-right">Pagado</th>
-                        <th className="p-3 text-right">Deuda</th>
-                        <th className="p-3 text-right">Acción</th>
+                        <th scope="col" className="p-3">ID / Fecha</th>
+                        <th scope="col" className="p-3">Estado</th>
+                        <th scope="col" className="p-3">Ítems</th>
+                        <th scope="col" className="p-3 text-right">Total</th>
+                        <th scope="col" className="p-3 text-right">Pagado</th>
+                        <th scope="col" className="p-3 text-right">Deuda</th>
+                        <th scope="col" className="p-3 text-right">Acción</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -1040,26 +1114,26 @@ export default function ClienteDetallePage({ params }: PageProps) {
                               <span className="font-bold text-slate-900 font-mono block">
                                 #{formatearCodigo(p.numero_secuencial, p.created_at)}
                               </span>
-                              <span className="text-[11px] text-slate-400">
+                              <span className="text-[11px] text-slate-600">
                                 {new Date(p.created_at).toLocaleDateString('es-AR')}
                               </span>
                             </td>
                             <td className="p-3">
                               <span
-                                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                className={`px-2 py-0.5 rounded text-[11px] font-bold uppercase ${
                                   p.estado === 'entregado'
                                     ? 'bg-green-100 text-green-800'
                                     : p.estado === 'confirmado'
                                     ? 'bg-blue-100 text-blue-800'
                                     : p.estado === 'cancelado'
-                                    ? 'bg-slate-100 text-slate-600'
-                                    : 'bg-amber-100 text-amber-800'
+                                    ? 'bg-slate-100 text-slate-700'
+                                    : 'bg-amber-100 text-amber-900'
                                 }`}
                               >
                                 {p.estado}
                               </span>
                             </td>
-                            <td className="p-3 text-slate-600">
+                            <td className="p-3 text-slate-700">
                               {p.items?.length || 0} filtros
                             </td>
                             <td className="p-3 text-right font-black text-slate-900 font-mono">
@@ -1069,14 +1143,14 @@ export default function ClienteDetallePage({ params }: PageProps) {
                               ${pagado.toLocaleString('es-AR', { minimumFractionDigits: 2 })}
                             </td>
                             <td className="p-3 text-right font-mono font-bold">
-                              <span className={deuda > 0 ? 'text-red-600 font-black' : 'text-slate-400'}>
+                              <span className={deuda > 0 ? 'text-red-700 font-black' : 'text-slate-600'}>
                                 ${deuda.toLocaleString('es-AR', { minimumFractionDigits: 2 })}
                               </span>
                             </td>
                             <td className="p-3 text-right">
                               <Link
                                 href={`/admin/pedidos/${p.id}`}
-                                className="px-3 py-1 bg-blue-900 hover:bg-blue-800 text-white rounded font-bold text-[11px] inline-block"
+                                className="px-3 py-1.5 min-h-[36px] bg-blue-900 hover:bg-blue-800 text-white rounded font-bold text-[11px] inline-flex items-center"
                               >
                                 Ver Detalle →
                               </Link>
@@ -1095,25 +1169,25 @@ export default function ClienteDetallePage({ params }: PageProps) {
           {tabActivo === 'pagos' && (
             <div>
               {pagos.length === 0 ? (
-                <p className="text-xs text-slate-400 italic text-center py-8">
+                <p className="text-xs text-slate-600 italic text-center py-8">
                   No hay pagos registrados para este cliente.
                 </p>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs text-left">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase tracking-wider">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase tracking-wider text-[11px]">
                       <tr>
-                        <th className="p-3">Fecha</th>
-                        <th className="p-3">Pedido Vinculado</th>
-                        <th className="p-3">Método</th>
-                        <th className="p-3">Detalle / Referencia</th>
-                        <th className="p-3 text-right">Monto</th>
+                        <th scope="col" className="p-3">Fecha</th>
+                        <th scope="col" className="p-3">Pedido Vinculado</th>
+                        <th scope="col" className="p-3">Método</th>
+                        <th scope="col" className="p-3">Detalle / Referencia</th>
+                        <th scope="col" className="p-3 text-right">Monto</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {pagos.map((p) => (
                         <tr key={p.id} className="hover:bg-slate-50/60 transition-colors">
-                          <td className="p-3 text-slate-600 font-medium">
+                          <td className="p-3 text-slate-700 font-medium">
                             {new Date(p.fecha).toLocaleDateString('es-AR', {
                               day: '2-digit',
                               month: '2-digit',
@@ -1131,11 +1205,11 @@ export default function ClienteDetallePage({ params }: PageProps) {
                             </Link>
                           </td>
                           <td className="p-3">
-                            <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-slate-100 text-slate-700">
+                            <span className="px-2 py-0.5 rounded text-[11px] font-bold uppercase bg-slate-100 text-slate-700">
                               {p.metodo}
                             </span>
                           </td>
-                          <td className="p-3 text-slate-600 italic">
+                          <td className="p-3 text-slate-700 italic">
                             {p.nota || '—'}
                           </td>
                           <td className="p-3 text-right font-black font-mono text-green-700 text-sm">
@@ -1156,13 +1230,13 @@ export default function ClienteDetallePage({ params }: PageProps) {
               <div className="flex items-center justify-between gap-4 flex-wrap bg-slate-50 p-4 rounded-lg border border-slate-200/80">
                 <div className="flex items-center gap-6 flex-wrap">
                   <div>
-                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
+                    <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block">
                       Saldo Neto Unificado
                     </span>
                     <span
                       className={`text-lg font-black font-mono ${
                         saldoNeto < 0
-                          ? 'text-red-600'
+                          ? 'text-red-700'
                           : saldoNeto > 0
                           ? 'text-emerald-700'
                           : 'text-slate-700'
@@ -1176,11 +1250,11 @@ export default function ClienteDetallePage({ params }: PageProps) {
                     </span>
                   </div>
 
-                  <div className="border-l border-slate-200 pl-4">
-                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
+                  <div className="sm:border-l sm:border-slate-200 sm:pl-4">
+                    <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block">
                       Balance de Ajustes Manuales
                     </span>
-                    <span className="text-lg font-black font-mono text-slate-800">
+                    <span className="text-lg font-black font-mono text-slate-900">
                       ${balanceMovimientos.toLocaleString('es-AR', { minimumFractionDigits: 2 })}
                     </span>
                   </div>
@@ -1190,7 +1264,7 @@ export default function ClienteDetallePage({ params }: PageProps) {
                   <button
                     type="button"
                     onClick={() => setModalSaldo(true)}
-                    className="px-3.5 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-md text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+                    className="px-3.5 py-2 min-h-[38px] bg-blue-900 hover:bg-blue-800 text-white rounded-md text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
                   >
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
                       <rect x="2" y="4" width="20" height="16" rx="2" />
@@ -1204,13 +1278,13 @@ export default function ClienteDetallePage({ params }: PageProps) {
 
               {movimientosSaldo.length === 0 ? (
                 <div className="p-8 text-center bg-white border border-slate-200 rounded-lg">
-                  <p className="text-xs text-slate-400 italic mb-3">
+                  <p className="text-xs text-slate-600 italic mb-3">
                     Este cliente no registra movimientos manuales de cuenta corriente.
                   </p>
                   <button
                     type="button"
                     onClick={() => setModalSaldo(true)}
-                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-md transition-colors cursor-pointer"
+                    className="px-3 py-2 min-h-[38px] bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs rounded-md transition-colors cursor-pointer"
                   >
                     + Registrar primer ajuste
                   </button>
@@ -1218,24 +1292,23 @@ export default function ClienteDetallePage({ params }: PageProps) {
               ) : (
                 <div className="overflow-x-auto border border-slate-200 rounded-lg">
                   <table className="w-full text-xs text-left">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase tracking-wider">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase tracking-wider text-[11px]">
                       <tr>
-                        <th className="p-3">Fecha</th>
-                        <th className="p-3">Tipo de Movimiento</th>
-                        <th className="p-3">Pedido Vinculado</th>
-                        <th className="p-3">Descripción / Motivo</th>
-                        <th className="p-3 text-right">Monto</th>
-                        <th className="p-3 text-right">Acción</th>
+                        <th scope="col" className="p-3">Fecha</th>
+                        <th scope="col" className="p-3">Tipo de Movimiento</th>
+                        <th scope="col" className="p-3">Pedido Vinculado</th>
+                        <th scope="col" className="p-3">Descripción / Motivo</th>
+                        <th scope="col" className="p-3 text-right">Monto</th>
+                        <th scope="col" className="p-3 text-right">Acción</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {movimientosSaldo.map((m) => {
                         const esCredito = Number(m.monto) > 0;
-                        const esDeuda = Number(m.monto) < 0;
 
                         return (
                           <tr key={m.id} className="hover:bg-slate-50/60 transition-colors">
-                            <td className="p-3 text-slate-600">
+                            <td className="p-3 text-slate-700">
                               {new Date(m.fecha).toLocaleDateString('es-AR', {
                                 day: '2-digit',
                                 month: '2-digit',
@@ -1246,11 +1319,11 @@ export default function ClienteDetallePage({ params }: PageProps) {
                             </td>
                             <td className="p-3">
                               <span
-                                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                className={`px-2 py-0.5 rounded text-[11px] font-bold uppercase ${
                                   esCredito
                                     ? 'bg-emerald-100 text-emerald-800'
                                     : m.tipo === 'aplicado'
-                                    ? 'bg-blue-100 text-blue-800'
+                                    ? 'bg-blue-100 text-blue-900'
                                     : 'bg-red-100 text-red-800'
                                 }`}
                               >
@@ -1273,12 +1346,12 @@ export default function ClienteDetallePage({ params }: PageProps) {
                                 '—'
                               )}
                             </td>
-                            <td className="p-3 text-slate-600 font-medium">
+                            <td className="p-3 text-slate-700 font-medium">
                               {m.descripcion || m.nota || '—'}
                             </td>
                             <td
                               className={`p-3 text-right font-black font-mono text-sm ${
-                                esCredito ? 'text-emerald-700' : 'text-red-600'
+                                esCredito ? 'text-emerald-700' : 'text-red-700'
                               }`}
                             >
                               {esCredito ? '+' : ''}
@@ -1288,7 +1361,7 @@ export default function ClienteDetallePage({ params }: PageProps) {
                               <button
                                 type="button"
                                 onClick={() => handleEliminarMovimientoSaldo(m.id)}
-                                className="text-slate-400 hover:text-red-600 p-1.5 rounded hover:bg-slate-100 transition-colors cursor-pointer"
+                                className="text-slate-600 hover:text-red-700 p-2 min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded hover:bg-slate-100 transition-colors cursor-pointer"
                                 title="Eliminar este movimiento"
                                 aria-label="Eliminar movimiento de saldo"
                               >
@@ -1311,20 +1384,34 @@ export default function ClienteDetallePage({ params }: PageProps) {
           {/* TAB 4: PRECIOS PERSONALIZADOS */}
           {tabActivo === 'precios' && (
             <div className="space-y-6">
+              {errorPrecio && (
+                <div role="alert" className="p-3 bg-red-50 border border-red-200 rounded-md text-red-800 text-xs font-semibold flex items-center justify-between gap-2">
+                  <span>{errorPrecio}</span>
+                  <button
+                    type="button"
+                    onClick={() => setErrorPrecio(null)}
+                    className="font-bold hover:underline cursor-pointer shrink-0"
+                  >
+                    Cerrar
+                  </button>
+                </div>
+              )}
+
               {/* Formulario nuevo precio */}
-              <form onSubmit={handleGuardarPrecio} className="bg-slate-50 p-4 rounded-md border border-slate-200 flex flex-col sm:flex-row items-end gap-3">
-                <div className="flex-1">
-                  <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+              <form onSubmit={handleGuardarPrecio} className="bg-slate-50 p-4 rounded-md border border-slate-200 flex flex-col sm:flex-row sm:items-end gap-3">
+                <div className="flex-1 w-full">
+                  <label htmlFor="nuevo-codigo-fhl" className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
                     Código FHL
                   </label>
                   <input
+                    id="nuevo-codigo-fhl"
                     type="text"
                     required
                     list="catalogo-filtros-fhl"
                     placeholder="Ej: FHL-001"
                     value={nuevoCodigoFhl}
                     onChange={(e) => setNuevoCodigoFhl(e.target.value)}
-                    className="w-full border border-slate-300 rounded px-3 py-1.5 text-xs text-slate-900 bg-white font-bold uppercase"
+                    className="w-full border border-slate-300 rounded px-3 py-2 text-xs text-slate-900 bg-white font-bold uppercase"
                   />
                   <datalist id="catalogo-filtros-fhl">
                     {catalogoFiltros.map((f) => (
@@ -1335,11 +1422,12 @@ export default function ClienteDetallePage({ params }: PageProps) {
                   </datalist>
                 </div>
 
-                <div className="w-40">
-                  <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                <div className="w-full sm:w-44">
+                  <label htmlFor="nuevo-precio-especial" className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
                     Precio Especial ($)
                   </label>
                   <input
+                    id="nuevo-precio-especial"
                     type="number"
                     step="0.01"
                     min="0"
@@ -1347,14 +1435,14 @@ export default function ClienteDetallePage({ params }: PageProps) {
                     placeholder="Ej: 15400"
                     value={nuevoPrecio}
                     onChange={(e) => setNuevoPrecio(e.target.value)}
-                    className="w-full border border-slate-300 rounded px-3 py-1.5 text-xs text-slate-900 bg-white font-mono font-bold"
+                    className="w-full border border-slate-300 rounded px-3 py-2 text-xs text-slate-900 bg-white font-mono font-bold"
                   />
                 </div>
 
                 <button
                   type="submit"
                   disabled={guardandoPrecio}
-                  className="bg-blue-900 hover:bg-blue-800 text-white px-4 py-2 rounded font-bold text-xs transition-colors disabled:opacity-50"
+                  className="bg-blue-900 hover:bg-blue-800 text-white px-4 py-2 min-h-[38px] rounded font-bold text-xs transition-colors disabled:opacity-50 cursor-pointer shrink-0"
                 >
                   {guardandoPrecio ? 'Guardando...' : 'Asignar Precio'}
                 </button>
@@ -1362,7 +1450,7 @@ export default function ClienteDetallePage({ params }: PageProps) {
 
               {/* Lista de precios */}
               {preciosCliente.length === 0 ? (
-                <p className="text-xs text-slate-400 italic text-center py-6">
+                <p className="text-xs text-slate-600 italic text-center py-6">
                   No hay precios especiales asignados para este cliente. Se utilizará el precio base de cada producto.
                 </p>
               ) : (
@@ -1374,21 +1462,26 @@ export default function ClienteDetallePage({ params }: PageProps) {
                     >
                       <div>
                         <span className="font-bold text-blue-900 text-xs block">{pc.codigo_fhl}</span>
-                        <span className="text-[10px] text-slate-400">
+                        <span className="text-[11px] text-slate-600">
                           Actualizado: {new Date(pc.updated_at).toLocaleDateString('es-AR')}
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-3">
+                      <div className="flex items-center gap-2">
                         <span className="font-black text-slate-900 font-mono text-sm">
                           ${Number(pc.precio).toLocaleString('es-AR', { minimumFractionDigits: 2 })}
                         </span>
                         <button
+                          type="button"
                           onClick={() => handleEliminarPrecio(pc.id, pc.codigo_fhl)}
-                          className="text-slate-400 hover:text-red-600 p-1"
+                          className="text-slate-600 hover:text-red-700 p-2 min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded hover:bg-red-50 transition-colors cursor-pointer"
                           title="Eliminar precio especial"
+                          aria-label={`Eliminar precio especial de ${pc.codigo_fhl}`}
                         >
-                          &times;
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
+                            <line x1="18" y1="6" x2="6" y2="18" />
+                            <line x1="6" y1="6" x2="18" y2="18" />
+                          </svg>
                         </button>
                       </div>
                     </div>
@@ -1397,54 +1490,64 @@ export default function ClienteDetallePage({ params }: PageProps) {
               )}
             </div>
           )}
-
         </div>
       </div>
 
       {/* Modal Editar Cliente */}
-      {modalEditar && (
-        <div className="fixed inset-0 z-[1000] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-lg shadow-2xl max-w-2xl w-full p-6 animate-in zoom-in-95 duration-150 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3 mb-4">
-              <div>
-                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
-                  Ficha de Cliente
-                </span>
-                <h3 className="text-lg font-black text-slate-800">
-                  Editar Configuración de {cliente.nombre}
-                </h3>
-              </div>
-              <button
-                onClick={() => setModalEditar(false)}
-                className="text-slate-400 hover:text-slate-700 p-1.5 rounded-md hover:bg-slate-100"
-              >
-                &times;
-              </button>
+      <AccessibleModal
+        open={modalEditar}
+        onClose={guardandoCliente ? () => {} : () => setModalEditar(false)}
+        labelledBy="modal-editar-cliente-titulo"
+        maxWidthClass="max-w-2xl"
+        zIndexClass="z-[1000]"
+      >
+        <div className="bg-white rounded-lg shadow-2xl w-full p-6 fhl-zoom-in max-h-[90vh] overflow-y-auto">
+          <div className="flex items-center justify-between border-b border-slate-100 pb-3 mb-4">
+            <div>
+              <span className="text-[11px] font-bold text-slate-600 uppercase tracking-widest">
+                Ficha de Cliente
+              </span>
+              <h2 id="modal-editar-cliente-titulo" className="text-lg font-black text-slate-900">
+                Editar Configuración de {cliente.nombre}
+              </h2>
             </div>
+            <button
+              type="button"
+              onClick={() => setModalEditar(false)}
+              disabled={guardandoCliente}
+              aria-label="Cerrar modal"
+              className="text-slate-600 hover:text-slate-900 p-2 min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-md hover:bg-slate-100 cursor-pointer disabled:opacity-50"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
 
-            {errorModal && (
-              <div className="mb-4 p-2.5 bg-red-50 border border-red-200 rounded-md text-red-700 text-xs font-semibold">
-                {errorModal}
+          {errorModal && (
+            <div role="alert" className="mb-4 p-2.5 bg-red-50 border border-red-200 rounded-md text-red-800 text-xs font-semibold">
+              {errorModal}
+            </div>
+          )}
+
+          <form onSubmit={handleGuardarCliente} className="space-y-4">
+            {/* Bloque 1: Identificación */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="sm:col-span-2">
+                <label htmlFor="edit-cliente-nombre" className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                  Razón Social / Nombre Comercial *
+                </label>
+                <input
+                  id="edit-cliente-nombre"
+                  type="text"
+                  required
+                  value={formNombre}
+                  onChange={(e) => setFormNombre(e.target.value)}
+                  placeholder="Ej: Distribuidora Central S.A."
+                  className="w-full border border-slate-300 rounded-md px-3 py-2 text-xs text-slate-900 focus:ring-2 focus:ring-blue-600 focus:outline-none font-semibold"
+                />
               </div>
-            )}
-
-            <div className="space-y-4">
-              
-              {/* Bloque 1: Identificación */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="sm:col-span-2">
-                  <label htmlFor="edit-cliente-nombre" className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                    Razón Social / Nombre Comercial *
-                  </label>
-                  <input
-                    id="edit-cliente-nombre"
-                    type="text"
-                    value={formNombre}
-                    onChange={(e) => setFormNombre(e.target.value)}
-                    placeholder="Ej: Distribuidora Central S.A."
-                    className="w-full border border-slate-300 rounded-md px-3 py-2 text-xs text-slate-900 focus:ring-2 focus:ring-blue-600 focus:outline-none font-semibold"
-                  />
-                </div>
 
                 <div>
                   <label htmlFor="edit-cliente-cuit" className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1">
@@ -1645,26 +1748,26 @@ export default function ClienteDetallePage({ params }: PageProps) {
                 />
               </div>
 
-            </div>
-
             <div className="mt-6 pt-3 border-t border-slate-100 flex justify-end gap-2">
               <button
+                type="button"
                 onClick={() => setModalEditar(false)}
-                className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors"
+                disabled={guardandoCliente}
+                className="px-4 py-2 min-h-[40px] text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer"
               >
                 Cancelar
               </button>
               <button
-                onClick={handleGuardarCliente}
+                type="submit"
                 disabled={guardandoCliente}
-                className="px-5 py-2 text-xs font-bold text-white bg-blue-900 hover:bg-blue-800 rounded-md transition-colors shadow disabled:opacity-50"
+                className="px-5 py-2 min-h-[40px] text-xs font-bold text-white bg-blue-900 hover:bg-blue-800 rounded-md transition-colors shadow disabled:opacity-50 cursor-pointer"
               >
                 {guardandoCliente ? 'Guardando...' : 'Guardar Cambios'}
               </button>
             </div>
-          </div>
+          </form>
         </div>
-      )}
+      </AccessibleModal>
 
       {/* Modal de Ajuste de Saldo */}
       {cliente && (
@@ -1682,6 +1785,22 @@ export default function ClienteDetallePage({ params }: PageProps) {
         />
       )}
 
+      {dialogo}
     </div>
+  );
+}
+
+export default function ClienteDetallePage({ params }: PageProps) {
+  const { id: clienteId } = use(params);
+  return (
+    <Suspense
+      fallback={
+        <div className="py-20 text-center text-xs font-semibold text-slate-600">
+          Cargando ficha del cliente...
+        </div>
+      }
+    >
+      <ClienteDetalleContenido clienteId={clienteId} />
+    </Suspense>
   );
 }

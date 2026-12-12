@@ -1,10 +1,30 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
-import { supabase } from '@/lib/supabase';
-import type { Filtro, Vehiculo, ListaPrecio } from '@/lib/types';
+import { Suspense, useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { construirUrlQuery, urlActualConQuery, type QueryParamValue } from '@/lib/url-state';
+import { fetchAllRows } from '@/lib/supabase-pagination';
+import { calcularResumenCuentaCliente, type ResumenCuentaCliente } from '@/lib/cuentas-corrientes';
+import type { Filtro, Vehiculo, ListaPrecio, Cliente, Pedido, ItemPedido, Pago, MovimientoSaldo } from '@/lib/types';
 import ImportadorExcel from '@/app/admin/productos/components/ImportadorExcel';
 import MarkdownViewer from './components/MarkdownViewer';
+
+interface PresupuestoRow {
+  id: string;
+  cliente_id?: string | null;
+  total?: number | null;
+  created_at?: string | null;
+  [key: string]: unknown;
+}
+
+function obtenerMensajeError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'object' && err !== null && 'message' in err) {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === 'string' && msg.trim()) return msg;
+  }
+  return fallback;
+}
 
 interface MensajeChat {
   id: string;
@@ -32,70 +52,88 @@ interface DiagnosticoAuditoria {
   recomendaciones: string[];
 }
 
-export default function AuditoriaAdminPage() {
+function AuditoriaAdminContenido() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const importarParam = searchParams.get('importar');
+  const modalImportar: 'filtros' | 'vehiculos' | null =
+    importarParam === 'filtros' || importarParam === 'vehiculos' ? importarParam : null;
+
+  const navegarQuery = useCallback(
+    (updates: Record<string, QueryParamValue>, mode: 'push' | 'replace' = 'push') => {
+      const actual = urlActualConQuery(pathname, searchParams);
+      const destino = construirUrlQuery(pathname, searchParams, updates);
+      if (destino === actual) return;
+      if (mode === 'replace') router.replace(destino, { scroll: false });
+      else router.push(destino, { scroll: false });
+    },
+    [pathname, router, searchParams]
+  );
+
   const [cargandoDatos, setCargandoDatos] = useState(true);
   const [auditandoIA, setAuditandoIA] = useState(false);
 
   // Tablas en memoria
   const [filtros, setFiltros] = useState<Filtro[]>([]);
   const [vehiculos, setVehiculos] = useState<Vehiculo[]>([]);
-  const [clientes, setClientes] = useState<any[]>([]);
-  const [pedidos, setPedidos] = useState<any[]>([]);
-  const [itemsPedido, setItemsPedido] = useState<any[]>([]);
+  const [clientes, setClientes] = useState<Cliente[]>([]);
+  const [pedidos, setPedidos] = useState<Pedido[]>([]);
+  const [itemsPedido, setItemsPedido] = useState<ItemPedido[]>([]);
   const [listasPrecios, setListasPrecios] = useState<ListaPrecio[]>([]);
-  const [itemsListaPrecio, setItemsListaPrecio] = useState<any[]>([]);
-  const [presupuestos, setPresupuestos] = useState<any[]>([]);
-  const [pagos, setPagos] = useState<any[]>([]);
-  const [movimientosSaldo, setMovimientosSaldo] = useState<any[]>([]);
+  const [presupuestos, setPresupuestos] = useState<PresupuestoRow[]>([]);
+  const [pagos, setPagos] = useState<Pago[]>([]);
+  const [movimientosSaldo, setMovimientosSaldo] = useState<MovimientoSaldo[]>([]);
 
   const [diagnostico, setDiagnostico] = useState<DiagnosticoAuditoria | null>(null);
-  const [modalImportar, setModalImportar] = useState<'filtros' | 'vehiculos' | null>(null);
   const [mostrarTablaDetalle, setMostrarTablaDetalle] = useState(false);
+  const [errorCarga, setErrorCarga] = useState<string | null>(null);
 
   // Chat con la IA
   const [mensajes, setMensajes] = useState<MensajeChat[]>([]);
   const [inputMensaje, setInputMensaje] = useState('');
   const [enviandoMensaje, setEnviandoMensaje] = useState(false);
-  const [temperatura, setTemperatura] = useState<number>(0.0);
-  const chatBottomRef = useRef<HTMLDivElement>(null);
+  const chatLogRef = useRef<HTMLDivElement>(null);
 
-  const cargarYAuditar = async () => {
+  const cargarDatos = useCallback(async () => {
     setCargandoDatos(true);
+    setErrorCarga(null);
     try {
       const [
-        resFiltros,
-        resVehiculos,
-        resClientes,
-        resPedidos,
-        resItemsPedido,
-        resListas,
-        resItemsListas,
-        resPresupuestos,
-        resPagos,
-        resMovimientosSaldo,
+        dataFiltros,
+        dataVehiculos,
+        dataClientes,
+        dataPedidos,
+        dataItemsPedido,
+        dataListas,
+        dataItemsListas,
+        dataPresupuestos,
+        dataPagos,
+        dataMovimientos,
       ] = await Promise.all([
-        supabase.from('Tabla A').select('*').or('eliminado.is.null,eliminado.eq.false'),
-        supabase.from('Tabla B').select('*').or('eliminado.is.null,eliminado.eq.false'),
-        supabase.from('clientes').select('*').eq('eliminado', false),
-        supabase.from('pedidos').select('*').order('created_at', { ascending: false }),
-        supabase.from('items_pedido').select('*'),
-        supabase.from('listas_precios').select('*'),
-        supabase.from('items_lista_precio').select('*'),
-        supabase.from('presupuestos').select('*'),
-        supabase.from('pagos').select('*'),
-        supabase.from('movimientos_saldo').select('*'),
+        fetchAllRows<Filtro>('Tabla A', {
+          applyFilter: (q) => q.or('eliminado.is.null,eliminado.eq.false'),
+        }),
+        fetchAllRows<Vehiculo>('Tabla B', {
+          applyFilter: (q) => q.or('eliminado.is.null,eliminado.eq.false'),
+        }),
+        fetchAllRows<Cliente>('clientes', {
+          applyFilter: (q) => q.eq('eliminado', false),
+        }),
+        fetchAllRows<Pedido>('pedidos', {
+          orderBy: 'created_at',
+          ascending: false,
+          applyFilter: (q) => q.or('eliminado.is.null,eliminado.eq.false'),
+        }),
+        fetchAllRows<ItemPedido>('items_pedido'),
+        fetchAllRows<ListaPrecio>('listas_precios', {
+          applyFilter: (q) => q.or('eliminado.is.null,eliminado.eq.false'),
+        }),
+        fetchAllRows<{ id: string }>('items_lista_precio', { select: 'id' }),
+        fetchAllRows<PresupuestoRow>('presupuestos'),
+        fetchAllRows<Pago>('pagos'),
+        fetchAllRows<MovimientoSaldo>('movimientos_saldo'),
       ]);
-
-      const dataFiltros = (resFiltros.data as Filtro[]) || [];
-      const dataVehiculos = (resVehiculos.data as Vehiculo[]) || [];
-      const dataClientes = resClientes.data || [];
-      const dataPedidos = resPedidos.data || [];
-      const dataItemsPedido = resItemsPedido.data || [];
-      const dataListas = (resListas.data as ListaPrecio[]) || [];
-      const dataItemsListas = resItemsListas.data || [];
-      const dataPresupuestos = resPresupuestos.data || [];
-      const dataPagos = resPagos.data || [];
-      const dataMovimientos = resMovimientosSaldo.data || [];
 
       setFiltros(dataFiltros);
       setVehiculos(dataVehiculos);
@@ -103,91 +141,103 @@ export default function AuditoriaAdminPage() {
       setPedidos(dataPedidos);
       setItemsPedido(dataItemsPedido);
       setListasPrecios(dataListas);
-      setItemsListaPrecio(dataItemsListas);
       setPresupuestos(dataPresupuestos);
       setPagos(dataPagos);
       setMovimientosSaldo(dataMovimientos);
 
-      // Calcular mapa de pagos por pedido
-      const pagosMap = new Map<string, number>();
-      dataPagos.forEach((p: any) => {
-        if (p.pedido_id) {
-          pagosMap.set(p.pedido_id, (pagosMap.get(p.pedido_id) || 0) + Number(p.monto || 0));
-        }
+      // Calcular deuda neta consolidada usando el motor FIFO oficial
+      const pedidosPorCliente = new Map<string, Pedido[]>();
+      dataPedidos.forEach((p) => {
+        if (!p.cliente_id) return;
+        const arr = pedidosPorCliente.get(p.cliente_id) || [];
+        arr.push(p);
+        pedidosPorCliente.set(p.cliente_id, arr);
       });
 
-      // Calcular deuda por pedidos impagos agrupados por cliente
-      const deudaPedidosMap = new Map<string, number>();
-      dataPedidos.forEach((p: any) => {
-        if (p.eliminado || p.estado === 'cancelado') return;
-        const total = Number(p.total || 0);
-        const abonado = pagosMap.get(p.id) || 0;
-        const pendiente = Math.max(0, total - abonado);
-        if (p.cliente_id && pendiente > 0) {
-          deudaPedidosMap.set(p.cliente_id, (deudaPedidosMap.get(p.cliente_id) || 0) + pendiente);
-        }
+      const pagosPorCliente = new Map<string, Pago[]>();
+      dataPagos.forEach((pg) => {
+        if (!pg.cliente_id) return;
+        const arr = pagosPorCliente.get(pg.cliente_id) || [];
+        arr.push(pg);
+        pagosPorCliente.set(pg.cliente_id, arr);
       });
 
-      // Calcular saldo en cuenta corriente por cliente (movimientos_saldo con signo)
-      const balanceMovimientosMap = new Map<string, number>();
-      dataMovimientos.forEach((m: any) => {
-        if (m.cliente_id) {
-          balanceMovimientosMap.set(
-            m.cliente_id,
-            (balanceMovimientosMap.get(m.cliente_id) || 0) + Number(m.monto || 0)
-          );
-        }
+      const movsPorCliente = new Map<string, MovimientoSaldo[]>();
+      dataMovimientos.forEach((m) => {
+        if (!m.cliente_id) return;
+        const arr = movsPorCliente.get(m.cliente_id) || [];
+        arr.push(m);
+        movsPorCliente.set(m.cliente_id, arr);
       });
 
-      // Calcular saldo neto de cada cliente
       let deudaTotalCalculada = 0;
-      dataClientes.forEach((c: any) => {
-        const deudaPed = deudaPedidosMap.get(c.id) || 0;
-        const balanceMov = balanceMovimientosMap.get(c.id) || 0;
-        const saldoNeto = balanceMov - deudaPed; // (+) a favor, (-) deuda
-        if (saldoNeto < 0) deudaTotalCalculada += Math.abs(saldoNeto);
+      dataClientes.forEach((c) => {
+        const res = calcularResumenCuentaCliente({
+          pedidos: pedidosPorCliente.get(c.id) || [],
+          pagos: pagosPorCliente.get(c.id) || [],
+          movimientosSaldo: movsPorCliente.get(c.id) || [],
+        });
+        deudaTotalCalculada += res.deudaTotal;
       });
 
-      // Iniciar mensaje de bienvenida del chat
       setMensajes([
         {
           id: 'msg-bienvenida',
           rol: 'assistant',
-          texto: `¡Hola! Soy tu **Auditor Integral de FHL Filtros**.\n\nTengo acceso en tiempo real a **todas las tablas de la empresa**:\n* 📦 **${dataFiltros.length} Filtros de Habitáculo** (Tabla A)\n* 🚗 **${dataVehiculos.length} Aplicaciones de Vehículos** (Tabla B)\n* 👥 **${dataClientes.length} Clientes** (Deuda total consolidada a cobrar: **$${deudaTotalCalculada.toLocaleString('es-AR', { minimumFractionDigits: 2 })}**)\n* 🧾 **${dataPedidos.length} Pedidos de Facturación** (${dataItemsPedido.length} ítems despachados)\n* 🏷️ **${dataListas.length} Listas de Precios** (${dataItemsListas.length} precios por producto)\n* 📄 **${dataPresupuestos.length} Presupuestos** cotizados\n\nPodés pedirme auditorías de precios, extractos de deuda por cliente, rankings de los filtros más vendidos, o comparativas de compatibilidad.`,
+          texto: `¡Hola! Soy tu **Auditor Integral de FHL Filtros**.\n\nTengo acceso en tiempo real a **todas las tablas de la empresa**:\n* **${dataFiltros.length} Filtros de Habitáculo** (Tabla A)\n* **${dataVehiculos.length} Aplicaciones de Vehículos** (Tabla B)\n* **${dataClientes.length} Clientes** (Deuda neta consolidada a cobrar: **$${deudaTotalCalculada.toLocaleString('es-AR', { minimumFractionDigits: 2 })}**)\n* **${dataPedidos.length} Pedidos de Facturación** (${dataItemsPedido.length} ítems despachados)\n* **${dataListas.length} Listas de Precios** (${dataItemsListas.length} precios por producto)\n* **${dataPresupuestos.length} Presupuestos** cotizados\n\nPodés pedirme auditorías de precios, extractos de deuda por cliente, rankings de los filtros más vendidos, o comparativas de compatibilidad.`,
           timestamp: new Date(),
         },
       ]);
-
-      // Ejecutar auditoría IA con la base de datos actual
-      if (dataFiltros.length > 0) {
-        setAuditandoIA(true);
-        const res = await fetch('/api/admin/auditoria-excel', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tipo: 'filtros', filas: dataFiltros }),
-        });
-
-        if (res.ok) {
-          const json = await res.json();
-          if (json.success && json.auditoria) {
-            setDiagnostico(json.auditoria);
-          }
-        }
-      }
-    } catch (err) {
+    } catch (err: unknown) {
       console.error('Error al cargar datos para auditoría:', err);
+      setErrorCarga(obtenerMensajeError(err, 'No se pudieron cargar los datos para auditoría.'));
     } finally {
       setCargandoDatos(false);
+    }
+  }, []);
+
+  const ejecutarAuditoriaIA = async () => {
+    if (filtros.length === 0 || auditandoIA) return;
+    setAuditandoIA(true);
+    setErrorCarga(null);
+    try {
+      const res = await fetch('/api/admin/auditoria-excel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tipo: 'filtros', filas: filtros }),
+      });
+
+      const json = await res.json();
+      if (!res.ok || !json.success || !json.auditoria) {
+        throw new Error(json.error || 'No se pudo obtener el diagnóstico IA del catálogo.');
+      }
+      setDiagnostico(json.auditoria);
+    } catch (err: unknown) {
+      console.error('Error al ejecutar auditoría IA:', err);
+      setErrorCarga(obtenerMensajeError(err, 'Error al ejecutar auditoría IA.'));
+    } finally {
       setAuditandoIA(false);
     }
   };
 
   useEffect(() => {
-    cargarYAuditar();
-  }, []);
+    let cancelado = false;
+    Promise.resolve().then(() => {
+      if (!cancelado) void cargarDatos();
+    });
+    return () => {
+      cancelado = true;
+    };
+  }, [cargarDatos]);
 
   useEffect(() => {
-    chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (mensajes.length <= 1 && !enviandoMensaje) return;
+    if (chatLogRef.current) {
+      chatLogRef.current.scrollTo({
+        top: chatLogRef.current.scrollHeight,
+        behavior: 'smooth',
+      });
+    }
   }, [mensajes, enviandoMensaje]);
 
   // Métricas calculadas
@@ -201,42 +251,55 @@ export default function AuditoriaAdminPage() {
     (v) => v.filtro_asociado && !codigosFiltros.has(v.filtro_asociado.trim().toUpperCase())
   );
 
-  // Mapa de pagos para cálculos de KPI
-  const pagosMapGlobal = new Map<string, number>();
-  pagos.forEach((p) => {
-    if (p.pedido_id) {
-      pagosMapGlobal.set(p.pedido_id, (pagosMapGlobal.get(p.pedido_id) || 0) + Number(p.monto || 0));
-    }
-  });
+  // Cuentas corrientes por cliente usando el motor FIFO oficial
+  const { resumenPorCliente, estadoPagoPedidoMap, deudaTotalClientes } = useMemo(() => {
+    const pedPorCli = new Map<string, Pedido[]>();
+    pedidos.forEach((p) => {
+      if (!p.cliente_id) return;
+      const arr = pedPorCli.get(p.cliente_id) || [];
+      arr.push(p);
+      pedPorCli.set(p.cliente_id, arr);
+    });
 
-  const deudaPedidosMapGlobal = new Map<string, number>();
-  pedidos.forEach((p) => {
-    if (p.eliminado || p.estado === 'cancelado') return;
-    const total = Number(p.total || 0);
-    const abonado = pagosMapGlobal.get(p.id) || 0;
-    const pendiente = Math.max(0, total - abonado);
-    if (p.cliente_id && pendiente > 0) {
-      deudaPedidosMapGlobal.set(p.cliente_id, (deudaPedidosMapGlobal.get(p.cliente_id) || 0) + pendiente);
-    }
-  });
+    const pagPorCli = new Map<string, Pago[]>();
+    pagos.forEach((pg) => {
+      if (!pg.cliente_id) return;
+      const arr = pagPorCli.get(pg.cliente_id) || [];
+      arr.push(pg);
+      pagPorCli.set(pg.cliente_id, arr);
+    });
 
-  const balanceMovimientosMapGlobal = new Map<string, number>();
-  movimientosSaldo.forEach((m) => {
-    if (m.cliente_id) {
-      balanceMovimientosMapGlobal.set(
-        m.cliente_id,
-        (balanceMovimientosMapGlobal.get(m.cliente_id) || 0) + Number(m.monto || 0)
-      );
-    }
-  });
+    const movPorCli = new Map<string, MovimientoSaldo[]>();
+    movimientosSaldo.forEach((m) => {
+      if (!m.cliente_id) return;
+      const arr = movPorCli.get(m.cliente_id) || [];
+      arr.push(m);
+      movPorCli.set(m.cliente_id, arr);
+    });
 
-  let deudaTotalClientes = 0;
-  clientes.forEach((c) => {
-    const deuda = deudaPedidosMapGlobal.get(c.id) || 0;
-    const balanceMov = balanceMovimientosMapGlobal.get(c.id) || 0;
-    const saldoNeto = balanceMov - deuda;
-    if (saldoNeto < 0) deudaTotalClientes += Math.abs(saldoNeto);
-  });
+    const mapaClientes = new Map<string, ResumenCuentaCliente>();
+    const mapaEstadoPedido = new Map<string, string>();
+    let sumaDeuda = 0;
+
+    clientes.forEach((c) => {
+      const res = calcularResumenCuentaCliente({
+        pedidos: pedPorCli.get(c.id) || [],
+        pagos: pagPorCli.get(c.id) || [],
+        movimientosSaldo: movPorCli.get(c.id) || [],
+      });
+      mapaClientes.set(c.id, res);
+      sumaDeuda += res.deudaTotal;
+      res.pedidosConEstadoFIFO.forEach((pf) => {
+        mapaEstadoPedido.set(pf.id, pf.estadoPagoFIFO);
+      });
+    });
+
+    return {
+      resumenPorCliente: mapaClientes,
+      estadoPagoPedidoMap: mapaEstadoPedido,
+      deudaTotalClientes: sumaDeuda,
+    };
+  }, [clientes, pedidos, pagos, movimientosSaldo]);
 
   const facturacionTotalPedidos = pedidos
     .filter((p) => !p.eliminado && p.estado !== 'cancelado')
@@ -287,9 +350,10 @@ export default function AuditoriaAdminPage() {
         const cod = (it.codigo_fhl || '').trim().toUpperCase();
         if (cod) {
           const actual = ventasPorFiltro.get(cod) || { cantidad: 0, totalFacturado: 0 };
+          const subtotalRow = (it as ItemPedido & { subtotal?: number | null }).subtotal;
           ventasPorFiltro.set(cod, {
             cantidad: actual.cantidad + (it.cantidad || 0),
-            totalFacturado: actual.totalFacturado + (Number(it.subtotal) || (Number(it.precio_unitario || 0) * (it.cantidad || 0))),
+            totalFacturado: actual.totalFacturado + (Number(subtotalRow) || (Number(it.precio_unitario || 0) * (it.cantidad || 0))),
           });
         }
       });
@@ -303,21 +367,20 @@ export default function AuditoriaAdminPage() {
       listasPrecios.forEach((l) => mapaListas.set(String(l.id), l.nombre));
 
       const clientesResumen = clientes.map((c) => {
-        const deudaPedidos = deudaPedidosMapGlobal.get(c.id) || 0;
-        const balanceMov = balanceMovimientosMapGlobal.get(c.id) || 0;
-        const saldoNeto = balanceMov - deudaPedidos;
-        const totalDeudaReal = saldoNeto < 0 ? Math.abs(saldoNeto) : 0;
-        const totalSaldoAFavor = saldoNeto > 0 ? saldoNeto : 0;
+        const resumen = resumenPorCliente.get(c.id);
+        const totalDeudaReal = resumen?.deudaTotal || 0;
+        const totalSaldoAFavor = resumen?.saldoAFavor || 0;
+        const totalComprado = resumen?.totalComprado || 0;
 
         return {
           id: c.id,
           nombre: c.nombre,
-          deuda_pedidos_facturados: deudaPedidos,
-          ajustes_saldo_cuenta_corriente: balanceMov,
+          total_comprado_historico: totalComprado,
           deuda_total_real_a_cobrar: totalDeudaReal,
           saldo_a_favor_disponible: totalSaldoAFavor,
+          pedidos_impagos: resumen?.pedidosImpagosCount || 0,
           resumen_cuenta: totalDeudaReal > 0
-            ? `Deudor: Debe $${totalDeudaReal.toLocaleString('es-AR')} (Pedidos: $${deudaPedidos.toLocaleString('es-AR')}${balanceMov < 0 ? ` + Ajuste Deudor Cta Cte: $${Math.abs(balanceMov).toLocaleString('es-AR')}` : balanceMov > 0 ? ` - Saldo a Favor: $${balanceMov.toLocaleString('es-AR')}` : ''})`
+            ? `Deudor: Debe $${totalDeudaReal.toLocaleString('es-AR')}`
             : totalSaldoAFavor > 0
             ? `A Favor: Tiene $${totalSaldoAFavor.toLocaleString('es-AR')} a favor disponible`
             : 'Al Día ($0,00)',
@@ -332,14 +395,17 @@ export default function AuditoriaAdminPage() {
       const mapaClientes = new Map<string, string>();
       clientes.forEach((c) => mapaClientes.set(String(c.id), c.nombre));
 
-      const pedidosResumen = pedidos.map((p) => ({
-        id: p.id,
-        cliente: mapaClientes.get(String(p.cliente_id)) || 'Cliente Desconocido',
-        total: Number(p.total || 0),
-        estado: p.estado || 'pendiente',
-        pagado: p.pagado ? 'SÍ' : 'NO / PENDIENTE',
-        fecha: p.created_at ? new Date(p.created_at).toLocaleDateString('es-AR') : '—',
-      }));
+      const pedidosResumen = pedidos.map((p) => {
+        const estadoPago = estadoPagoPedidoMap.get(p.id) || 'pendiente';
+        return {
+          id: p.id,
+          cliente: mapaClientes.get(String(p.cliente_id)) || 'Cliente Desconocido',
+          total: Number(p.total || 0),
+          estado: p.estado || 'pendiente',
+          estado_pago: estadoPago === 'pagado' ? 'PAGADO' : estadoPago === 'parcial' ? 'PARCIAL' : 'PENDIENTE',
+          fecha: p.created_at ? new Date(p.created_at).toLocaleDateString('es-AR') : '—',
+        };
+      });
 
       // CONTEXTO INTEGRAL DE TODAS LAS TABLAS DE FHL
       const contextoCatalogo = {
@@ -391,34 +457,13 @@ export default function AuditoriaAdminPage() {
         content: m.texto,
       }));
 
-      const systemPrompt = `Sos el Auditor Integral, Analista de Negocio y Experto Técnico de "FHL Filtros" (fábrica de filtros de habitáculo de Argentina).
-Tenés acceso al 100% de las tablas y bases de datos reales de la empresa:
-- Catálogo de Filtros (Tabla A: ${filtros.length} filtros con medidas, equivalencias y precios base).
-- Aplicaciones Vehiculares (Tabla B: ${vehiculos.length} compatibilidades por marca, modelo y año).
-- Clientes y Cuentas Corrientes (${clientes.length} clientes con saldos deudores de cuenta corriente).
-- Pedidos y Facturación (${pedidos.length} pedidos históricos y detalle de despachos).
-- Listas de Precios (${listasPrecios.length} listas comerciales y precios diferenciales).
-- Presupuestos y Cotizaciones.
-
-REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
-1. DEUDA NETA REAL (LO QUE DEBEN): Es la Deuda Bruta de Pedidos MENOS el Saldo a Favor del cliente.
-   - Cuando te pregunten sobre deudas de clientes, mostrá siempre:
-     * Deuda Bruta de Pedidos
-     * Saldo a Favor Descontado
-     * Deuda Neta Final a Pagar (lo que realmente deben)
-2. DIRECTIVAS DE MÁXIMA PRECISIÓN Y EXACTITUD (Temperatura: ${temperatura}):
-   - CERO ALUCINACIONES: Toda respuesta debe basarse ESTRICTAMENTE en los datos reales suministrados.
-   - GENERACIÓN DE TABLAS MARKDOWN: Siempre formateá listados, deudas, estados de cuenta o comparaciones en TABLAS MARKDOWN completas (| Cliente | Deuda Pedidos | Saldo a Favor | Deuda Neta a Pagar |).
-   - Idioma: Español rioplatense profesional, claro, analítico y preciso.`;
-
       const res = await fetch('/api/admin/auditoria-chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          systemPrompt,
           contextoCatalogo,
           historial: historialOpenRouter,
-          temperatura,
+          temperatura: 0.0,
         }),
       });
 
@@ -440,13 +485,13 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
           timestamp: new Date(),
         },
       ]);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setMensajes((prev) => [
         ...prev,
         {
           id: `ast-err-${Date.now()}`,
           rol: 'assistant',
-          texto: `Ocurrió un error al procesar el mensaje: ${err.message}`,
+          texto: `Ocurrió un error al procesar el mensaje: ${obtenerMensajeError(err, 'Error inesperado')}`,
           timestamp: new Date(),
         },
       ]);
@@ -468,25 +513,26 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
       {/* Barra Superior */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-white p-5 rounded-lg shadow-xs border border-slate-200/80">
         <div className="space-y-1">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="text-[11px] font-bold text-blue-900 uppercase tracking-wider bg-blue-50 px-2 py-0.5 rounded border border-blue-100">
               Auditor Integral IA
             </span>
-            <span className="text-[11px] text-slate-500 font-mono font-bold">GLM 5.2 / Nemotron Engine • Acceso Total DB</span>
+            <span className="text-[11px] text-slate-600 font-mono font-bold">GLM 5.2 / Nemotron Engine • Acceso Total DB</span>
           </div>
           <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
             Auditoría Inteligente de la Empresa
           </h1>
-          <p className="text-xs text-slate-500 font-medium">
-            Inspección continua de catálogo (Tabla A y B), clientes, cuentas corrientes, pedidos, listas de precios y presupuestos.
+          <p className="text-xs text-slate-600 font-medium">
+            Inspección de catálogo (Tabla A y B), clientes, cuentas corrientes, pedidos, listas de precios y presupuestos.
           </p>
         </div>
 
         {/* Acciones */}
         <div className="flex items-center gap-2 flex-wrap">
           <button
-            onClick={() => setModalImportar('filtros')}
-            className="px-3.5 py-2 bg-slate-50 hover:bg-slate-100 text-slate-700 font-bold text-xs rounded-md border border-slate-200 transition-colors shadow-2xs flex items-center gap-1.5 cursor-pointer"
+            type="button"
+            onClick={() => navegarQuery({ importar: 'filtros' })}
+            className="px-3.5 py-2 min-h-[38px] bg-slate-50 hover:bg-slate-100 text-slate-800 font-bold text-xs rounded-md border border-slate-200 transition-colors shadow-2xs flex items-center gap-1.5 cursor-pointer"
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
               <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" />
@@ -497,73 +543,99 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
           </button>
 
           <button
-            onClick={cargarYAuditar}
-            disabled={auditandoIA || cargandoDatos}
-            className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white font-bold text-xs rounded-md transition-colors shadow-2xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            type="button"
+            onClick={cargarDatos}
+            disabled={cargandoDatos}
+            className="px-3.5 py-2 min-h-[38px] bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs rounded-md transition-colors shadow-2xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10" />
+              <path d="M20.49 15a9 9 0 11-2.12-9.36L23 10" />
+            </svg>
+            <span>{cargandoDatos ? 'Actualizando...' : 'Actualizar Datos'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={ejecutarAuditoriaIA}
+            disabled={auditandoIA || cargandoDatos || filtros.length === 0}
+            className="px-4 py-2 min-h-[38px] bg-blue-900 hover:bg-blue-800 text-white font-bold text-xs rounded-md transition-colors shadow-2xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             {auditandoIA ? (
               <>
-                <div className="h-3.5 w-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                <span>Re-analizando...</span>
+                <div className="h-3.5 w-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" aria-hidden="true" />
+                <span>Analizando catálogo...</span>
               </>
             ) : (
               <>
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                  <polyline points="23 4 23 10 17 10" />
-                  <path d="M20.49 15a9 9 0 11-2.12-9.36L23 10" />
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
                 </svg>
-                <span>Re-analizar Todo</span>
+                <span>{diagnostico ? 'Re-analizar con IA' : 'Ejecutar Auditoría IA'}</span>
               </>
             )}
           </button>
         </div>
       </div>
 
+      {errorCarga && (
+        <div role="alert" className="p-3 bg-red-50 border border-red-200 rounded-md text-red-800 text-xs font-semibold flex items-center justify-between gap-3">
+          <span>{errorCarga}</span>
+          <button
+            type="button"
+            onClick={cargarDatos}
+            className="px-3 py-1.5 min-h-[32px] bg-red-700 hover:bg-red-800 text-white font-bold rounded text-xs cursor-pointer shrink-0"
+          >
+            Reintentar
+          </button>
+        </div>
+      )}
+
       {/* Franja de Indicadores Rápidos de Todas las Tablas */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <div className="bg-white px-4 py-3 rounded-lg border border-slate-200/80 shadow-2xs">
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Filtros Activos</span>
+          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block">Filtros Activos</span>
           <div className="flex items-baseline gap-1.5 mt-0.5">
-            <span className="text-lg font-black text-slate-800">{filtros.length}</span>
-            <span className="text-[10px] text-slate-400 font-medium">({ocultosWeb.length} ocultos)</span>
+            <span className="text-lg font-black text-slate-900">{filtros.length}</span>
+            <span className="text-[11px] text-slate-600 font-medium">({ocultosWeb.length} ocultos)</span>
           </div>
         </div>
 
         <div className="bg-white px-4 py-3 rounded-lg border border-slate-200/80 shadow-2xs">
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Vehículos (Tabla B)</span>
+          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block">Vehículos (Tabla B)</span>
           <div className="flex items-baseline gap-1.5 mt-0.5">
-            <span className="text-lg font-black text-slate-800">{vehiculos.length}</span>
-            <span className="text-[10px] text-slate-400 font-medium">modelos</span>
+            <span className="text-lg font-black text-slate-900">{vehiculos.length}</span>
+            <span className="text-[11px] text-slate-600 font-medium">modelos</span>
           </div>
         </div>
 
         <div className="bg-white px-4 py-3 rounded-lg border border-slate-200/80 shadow-2xs">
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Clientes Registrados</span>
+          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block">Clientes Registrados</span>
           <div className="flex items-baseline gap-1.5 mt-0.5">
-            <span className="text-lg font-black text-slate-800">{clientes.length}</span>
-            <span className="text-[10px] text-slate-400 font-medium">cuentas</span>
+            <span className="text-lg font-black text-slate-900">{clientes.length}</span>
+            <span className="text-[11px] text-slate-600 font-medium">cuentas</span>
           </div>
         </div>
 
         <div className={`px-4 py-3 rounded-lg border shadow-2xs ${deudaTotalClientes > 0 ? 'bg-amber-50/70 border-amber-200' : 'bg-white border-slate-200/80'}`}>
-          <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider block">Deuda Total Clientes</span>
-          <span className="text-base font-black font-mono text-amber-900 mt-0.5 block truncate">
+          <span className="text-[11px] font-bold text-amber-900 uppercase tracking-wider block">Deuda Total Clientes</span>
+          <span className="text-base font-black font-mono text-amber-950 mt-0.5 block truncate">
             ${deudaTotalClientes.toLocaleString('es-AR', { maximumFractionDigits: 0 })}
           </span>
         </div>
 
         <div className="bg-white px-4 py-3 rounded-lg border border-slate-200/80 shadow-2xs">
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Facturación Pedidos</span>
+          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block">Facturación Pedidos</span>
           <span className="text-base font-black font-mono text-emerald-800 mt-0.5 block truncate">
             ${facturacionTotalPedidos.toLocaleString('es-AR', { maximumFractionDigits: 0 })}
           </span>
         </div>
 
         <div className="bg-white px-4 py-3 rounded-lg border border-slate-200/80 shadow-2xs">
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Listas de Precios</span>
+          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block">Listas de Precios</span>
           <div className="flex items-baseline gap-1.5 mt-0.5">
-            <span className="text-lg font-black text-slate-800">{listasPrecios.length}</span>
-            <span className="text-[10px] text-slate-400 font-medium">activas</span>
+            <span className="text-lg font-black text-slate-900">{listasPrecios.length}</span>
+            <span className="text-[11px] text-slate-600 font-medium">activas</span>
           </div>
         </div>
       </div>
@@ -576,42 +648,44 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
               <div
                 className={`h-12 w-12 rounded-xl flex items-center justify-center font-black text-lg ${
                   diagnostico.dictamen === 'Aprobado'
-                    ? 'bg-emerald-100 text-emerald-800'
+                    ? 'bg-emerald-100 text-emerald-900'
                     : diagnostico.dictamen === 'Advertencias'
-                    ? 'bg-amber-100 text-amber-800'
-                    : 'bg-red-100 text-red-800'
+                    ? 'bg-amber-100 text-amber-900'
+                    : 'bg-red-100 text-red-900'
                 }`}
               >
                 {diagnostico.scoreSalud}%
               </div>
               <div>
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-bold text-slate-600 uppercase tracking-wider">
                     Score de Salud Técnica
                   </span>
                   <span
-                    className={`px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider ${
+                    className={`px-2 py-0.5 rounded text-[11px] font-black uppercase tracking-wider ${
                       diagnostico.dictamen === 'Aprobado'
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                         : diagnostico.dictamen === 'Advertencias'
-                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                        : 'bg-red-50 text-red-700 border border-red-200'
+                        ? 'bg-amber-50 text-amber-900 border border-amber-200'
+                        : 'bg-red-50 text-red-800 border border-red-200'
                     }`}
                   >
                     {diagnostico.dictamen}
                   </span>
                 </div>
-                <h3 className="text-base font-black text-slate-800 mt-0.5">
-                  Diagnóstico Automático del Catálogo
-                </h3>
+                <h2 className="text-base font-black text-slate-900 mt-0.5">
+                  Diagnóstico del Catálogo con IA
+                </h2>
               </div>
             </div>
 
             {diagnostico.filasConAlerta.length > 0 && (
               <button
                 type="button"
+                aria-expanded={mostrarTablaDetalle}
+                aria-controls="tabla-anomalias-catalogo"
                 onClick={() => setMostrarTablaDetalle(!mostrarTablaDetalle)}
-                className="text-xs font-bold text-blue-900 bg-blue-50 hover:bg-blue-100 px-3 py-1.5 rounded-md border border-blue-200 transition-colors cursor-pointer"
+                className="text-xs font-bold text-blue-900 bg-blue-50 hover:bg-blue-100 px-3 py-2 min-h-[36px] rounded-md border border-blue-200 transition-colors cursor-pointer"
               >
                 {mostrarTablaDetalle ? 'Ocultar Detalle' : `Ver ${diagnostico.filasConAlerta.length} Anomalías`}
               </button>
@@ -624,14 +698,14 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
 
           {/* Tabla de anomalías si se expande */}
           {mostrarTablaDetalle && diagnostico.filasConAlerta.length > 0 && (
-            <div className="max-h-60 overflow-y-auto border border-slate-200 rounded-lg">
+            <div id="tabla-anomalias-catalogo" className="max-h-60 overflow-y-auto border border-slate-200 rounded-lg">
               <table className="w-full text-xs text-left">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold sticky top-0 uppercase tracking-wider">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-700 font-bold sticky top-0 uppercase tracking-wider">
                   <tr>
-                    <th className="p-2.5">Código</th>
-                    <th className="p-2.5">Severidad</th>
-                    <th className="p-2.5">Anomalía</th>
-                    <th className="p-2.5">Sugerencia</th>
+                    <th scope="col" className="p-2.5">Código</th>
+                    <th scope="col" className="p-2.5">Severidad</th>
+                    <th scope="col" className="p-2.5">Anomalía</th>
+                    <th scope="col" className="p-2.5">Sugerencia</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -640,19 +714,19 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
                       <td className="p-2.5 font-bold font-mono text-slate-900">{a.codigo}</td>
                       <td className="p-2.5">
                         <span
-                          className={`text-[10px] font-bold px-2 py-0.5 rounded ${
+                          className={`text-[11px] font-bold px-2 py-0.5 rounded ${
                             a.severidad === 'alta'
-                              ? 'bg-red-100 text-red-800'
+                              ? 'bg-red-100 text-red-900'
                               : a.severidad === 'media'
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-slate-100 text-slate-700'
+                              ? 'bg-amber-100 text-amber-900'
+                              : 'bg-slate-100 text-slate-800'
                           }`}
                         >
                           {a.severidad.toUpperCase()}
                         </span>
                       </td>
-                      <td className="p-2.5 text-slate-700 font-medium">{a.mensaje}</td>
-                      <td className="p-2.5 text-slate-500">{a.sugerencia}</td>
+                      <td className="p-2.5 text-slate-800 font-medium">{a.mensaje}</td>
+                      <td className="p-2.5 text-slate-600">{a.sugerencia}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -663,20 +737,20 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
       )}
 
       {/* SECCIÓN DEL CHAT INTERACTIVO CON IA */}
-      <div className="bg-white rounded-xl border border-slate-200/80 shadow-xs flex flex-col h-[580px] overflow-hidden">
+      <div className="bg-white rounded-xl border border-slate-200/80 shadow-xs flex flex-col h-[460px] sm:h-[560px] overflow-hidden">
         {/* Encabezado del chat */}
         <div className="p-4 border-b border-slate-100 flex items-center justify-between bg-slate-50/50">
           <div className="flex items-center gap-2.5">
-            <div className="h-8 w-8 rounded-full bg-blue-900 text-white flex items-center justify-center font-black text-xs shadow-xs">
+            <div className="h-8 w-8 rounded-full bg-blue-900 text-white flex items-center justify-center font-black text-xs shadow-xs" aria-hidden="true">
               IA
             </div>
             <div>
-              <h3 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+              <h2 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
                 <span>Auditor Integral FHL</span>
-                <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" title="Conectado y listo" />
-              </h3>
-              <span className="text-[10px] text-slate-400 font-mono">
-                Indexado a 9 tablas: Filtros, Vehículos, Clientes, Pedidos, Precios y Presupuestos
+                <span className="h-2 w-2 rounded-full bg-emerald-600" aria-hidden="true" title="Conectado y listo" />
+              </h2>
+              <span className="text-[11px] text-slate-600 font-mono">
+                Indexado a tablas reales: Filtros, Vehículos, Clientes, Pedidos, Precios y Presupuestos
               </span>
             </div>
           </div>
@@ -694,7 +768,7 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
                   },
                 ]);
               }}
-              className="text-[11px] text-slate-500 hover:text-slate-800 font-bold px-2.5 py-1 rounded hover:bg-slate-200/60 transition-colors cursor-pointer"
+              className="text-[11px] text-slate-700 hover:text-slate-900 font-bold px-2.5 py-1.5 min-h-[34px] rounded hover:bg-slate-200/60 transition-colors cursor-pointer"
             >
               Limpiar Chat
             </button>
@@ -702,14 +776,20 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
         </div>
 
         {/* Mensajes del chat */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        <div
+          ref={chatLogRef}
+          role="log"
+          aria-live="polite"
+          aria-label="Historial de conversación con el Auditor IA"
+          className="flex-1 overflow-y-auto p-4 space-y-4"
+        >
           {mensajes.map((m) => (
             <div
               key={m.id}
               className={`flex gap-3 ${m.rol === 'user' ? 'justify-end' : 'justify-start'}`}
             >
               {m.rol === 'assistant' && (
-                <div className="h-7 w-7 rounded-full bg-blue-900 text-white flex items-center justify-center font-bold text-[10px] shrink-0 mt-0.5">
+                <div className="h-7 w-7 rounded-full bg-blue-900 text-white flex items-center justify-center font-bold text-[11px] shrink-0 mt-0.5" aria-hidden="true">
                   FHL
                 </div>
               )}
@@ -727,8 +807,8 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
                   <MarkdownViewer content={m.texto} />
                 )}
                 <span
-                  className={`text-[9px] block mt-1.5 ${
-                    m.rol === 'user' ? 'text-blue-200 text-right' : 'text-slate-400 text-left'
+                  className={`text-[11px] block mt-1.5 ${
+                    m.rol === 'user' ? 'text-blue-100 text-right' : 'text-slate-600 text-left'
                   }`}
                 >
                   {m.timestamp.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })}
@@ -739,22 +819,21 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
 
           {enviandoMensaje && (
             <div className="flex gap-3 justify-start">
-              <div className="h-7 w-7 rounded-full bg-blue-900 text-white flex items-center justify-center font-bold text-[10px] shrink-0 mt-0.5">
+              <div className="h-7 w-7 rounded-full bg-blue-900 text-white flex items-center justify-center font-bold text-[11px] shrink-0 mt-0.5" aria-hidden="true">
                 FHL
               </div>
-              <div className="bg-slate-50 border border-slate-200/80 rounded-xl rounded-tl-none p-3 text-xs text-slate-500 flex items-center gap-2">
-                <div className="h-3 w-3 border-2 border-blue-900 border-t-transparent rounded-full animate-spin" />
+              <div className="bg-slate-50 border border-slate-200/80 rounded-xl rounded-tl-none p-3 text-xs text-slate-600 flex items-center gap-2">
+                <div className="h-3 w-3 border-2 border-blue-900 border-t-transparent rounded-full animate-spin" aria-hidden="true" />
                 <span>Consultando las bases de datos con GLM 5.2...</span>
               </div>
             </div>
           )}
 
-          <div ref={chatBottomRef} />
         </div>
 
         {/* Sugerencias Rápidas */}
         <div className="px-4 py-2 bg-slate-50 border-t border-slate-100 flex items-center gap-2 overflow-x-auto text-xs">
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider shrink-0">
+          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider shrink-0">
             Sugerencias:
           </span>
           {sugerenciasRapidas.map((s, idx) => (
@@ -763,7 +842,7 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
               type="button"
               onClick={() => enviarMensajeChat(s)}
               disabled={enviandoMensaje}
-              className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold rounded-md transition-colors shadow-2xs whitespace-nowrap cursor-pointer text-[11px] disabled:opacity-50"
+              className="px-2.5 py-1.5 min-h-[34px] bg-white hover:bg-slate-100 border border-slate-200 text-slate-800 font-bold rounded-md transition-colors shadow-2xs whitespace-nowrap cursor-pointer text-[11px] disabled:opacity-50"
             >
               {s}
             </button>
@@ -771,27 +850,30 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
         </div>
 
         {/* Input para escribir */}
-        <div className="p-3 bg-white border-t border-slate-200/80 flex items-center gap-2">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            enviarMensajeChat(inputMensaje);
+          }}
+          className="p-3 bg-white border-t border-slate-200/80 flex items-center gap-2"
+        >
+          <label htmlFor="auditoria-chat-input" className="sr-only">
+            Escribí tu consulta para el auditor IA
+          </label>
           <input
+            id="auditoria-chat-input"
             type="text"
             value={inputMensaje}
             onChange={(e) => setInputMensaje(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                enviarMensajeChat(inputMensaje);
-              }
-            }}
             placeholder="Preguntale al auditor sobre catálogo, deudas de clientes, pedidos o precios..."
             disabled={enviandoMensaje}
-            className="flex-1 px-3.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-900 focus:bg-white text-slate-900 placeholder:text-slate-400 font-medium"
+            className="flex-1 min-h-[40px] px-3.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-900 focus:bg-white text-slate-900 placeholder:text-slate-500 font-medium"
           />
 
           <button
-            type="button"
-            onClick={() => enviarMensajeChat(inputMensaje)}
+            type="submit"
             disabled={enviandoMensaje || !inputMensaje.trim()}
-            className="px-4 py-2.5 bg-blue-900 hover:bg-blue-800 text-white font-bold text-xs rounded-lg transition-colors shadow-xs disabled:opacity-50 cursor-pointer flex items-center gap-1.5 shrink-0"
+            className="px-4 py-2 min-h-[40px] bg-blue-900 hover:bg-blue-800 text-white font-bold text-xs rounded-lg transition-colors shadow-xs disabled:opacity-50 cursor-pointer flex items-center gap-1.5 shrink-0"
           >
             <span>Enviar</span>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
@@ -799,20 +881,34 @@ REGLAS FINANCIERAS Y DE SALDOS DE CUENTA CORRIENTE:
               <polygon points="22 2 15 22 11 13 2 9 22 2" />
             </svg>
           </button>
-        </div>
+        </form>
       </div>
 
       {/* Modal de importación */}
       {modalImportar && (
         <ImportadorExcel
           tipo={modalImportar}
-          onCerrar={() => setModalImportar(null)}
+          onCerrar={() => navegarQuery({ importar: null })}
           onFinalizado={() => {
-            setModalImportar(null);
-            cargarYAuditar();
+            navegarQuery({ importar: null });
+            cargarDatos();
           }}
         />
       )}
     </div>
+  );
+}
+
+export default function AuditoriaAdminPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="py-20 text-center text-xs font-semibold text-slate-600">
+          Cargando auditoría IA...
+        </div>
+      }
+    >
+      <AuditoriaAdminContenido />
+    </Suspense>
   );
 }

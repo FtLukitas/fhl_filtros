@@ -1,9 +1,20 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { construirUrlQuery, urlActualConQuery, type QueryParamValue } from '../../../../lib/url-state';
 import { supabase } from '../../../../lib/supabase';
 import { calcularResumenCuentaCliente } from '../../../../lib/cuentas-corrientes';
-import type { Cliente, ListaPrecio } from '../../../../lib/types';
+import type { Cliente, ListaPrecio, Pedido, Pago, MovimientoSaldo } from '../../../../lib/types';
+
+function obtenerMensajeError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'object' && err !== null && 'message' in err) {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === 'string' && msg.trim()) return msg;
+  }
+  return fallback;
+}
 
 interface SelectorClienteProps {
   clienteSeleccionado: Cliente | null;
@@ -31,39 +42,83 @@ const formVacio: FormData = {
 };
 
 export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: SelectorClienteProps) {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+
+  const clienteVistaParam = searchParams.get('clienteVista');
+  const esEdicionUrl = clienteVistaParam === 'editar' && Boolean(clienteSeleccionado);
+  const vista: Vista =
+    clienteVistaParam === 'eliminados'
+      ? 'eliminados'
+      : clienteVistaParam === 'nuevo' || esEdicionUrl
+      ? 'formulario'
+      : 'selector';
+  const editandoId = esEdicionUrl && clienteSeleccionado ? clienteSeleccionado.id : null;
+
+  const expectedDraftKey = editandoId ? `editar:${editandoId}` : 'nuevo';
+  const baseFormData = useMemo<FormData>(() => {
+    if (editandoId && clienteSeleccionado) {
+      return {
+        nombre: clienteSeleccionado.nombre,
+        cuit: clienteSeleccionado.cuit || '',
+        direccion: clienteSeleccionado.direccion || '',
+        telefono: '',
+        email: '',
+        listaPrecioId: clienteSeleccionado.lista_precio_id || '',
+      };
+    }
+    return formVacio;
+  }, [editandoId, clienteSeleccionado]);
+
   const [clientes, setClientes] = useState<Cliente[]>([]);
   const [clientesEliminados, setClientesEliminados] = useState<Cliente[]>([]);
   const [listasPrecios, setListasPrecios] = useState<ListaPrecio[]>([]);
   const [cargando, setCargando] = useState(true);
-  const [vista, setVista] = useState<Vista>('selector');
-  const [formData, setFormData] = useState<FormData>(formVacio);
-  const [editandoId, setEditandoId] = useState<string | null>(null);
+  const [borradorForm, setBorradorForm] = useState<{ key: string; data: FormData } | null>(null);
   const [guardando, setGuardando] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmarEliminar, setConfirmarEliminar] = useState(false);
   const [saldoNetoCliente, setSaldoNetoCliente] = useState<number | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const formData =
+    borradorForm && borradorForm.key === expectedDraftKey ? borradorForm.data : baseFormData;
+
+  const actualizarCampoForm = (patch: Partial<FormData>) => {
+    setBorradorForm({ key: expectedDraftKey, data: { ...formData, ...patch } });
+  };
+
+  const navegarQuery = useCallback(
+    (updates: Record<string, QueryParamValue>, mode: 'push' | 'replace' = 'push') => {
+      const actual = urlActualConQuery(pathname, searchParams);
+      const destino = construirUrlQuery(pathname, searchParams, updates);
+      if (destino === actual) return;
+      if (mode === 'replace') router.replace(destino, { scroll: false });
+      else router.push(destino, { scroll: false });
+    },
+    [pathname, router, searchParams]
+  );
+
   // Cargar saldo neto del cliente seleccionado
   useEffect(() => {
-    if (!clienteSeleccionado) {
-      setSaldoNetoCliente(null);
-      return;
-    }
+    if (!clienteSeleccionado) return;
+    let cancelado = false;
 
-    async function cargarSaldo() {
-      if (!clienteSeleccionado) return;
+    async function cargarSaldo(clienteId: string) {
       try {
         const [resPed, resPag, resMov] = await Promise.all([
-          supabase.from('pedidos').select('*').eq('cliente_id', clienteSeleccionado.id),
-          supabase.from('pagos').select('*').eq('cliente_id', clienteSeleccionado.id),
-          supabase.from('movimientos_saldo').select('*').eq('cliente_id', clienteSeleccionado.id),
+          supabase.from('pedidos').select('*').eq('cliente_id', clienteId),
+          supabase.from('pagos').select('*').eq('cliente_id', clienteId),
+          supabase.from('movimientos_saldo').select('*').eq('cliente_id', clienteId),
         ]);
 
+        if (cancelado) return;
+
         const resumen = calcularResumenCuentaCliente({
-          pedidos: (resPed.data as any) || [],
-          pagos: (resPag.data as any) || [],
-          movimientosSaldo: (resMov.data as any) || [],
+          pedidos: (resPed.data as Pedido[]) || [],
+          pagos: (resPag.data as Pago[]) || [],
+          movimientosSaldo: (resMov.data as MovimientoSaldo[]) || [],
         });
 
         setSaldoNetoCliente(resumen.saldoNeto);
@@ -72,8 +127,13 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
       }
     }
 
-    cargarSaldo();
+    void cargarSaldo(clienteSeleccionado.id);
+    return () => {
+      cancelado = true;
+    };
   }, [clienteSeleccionado]);
+
+  const saldoVisible = clienteSeleccionado ? saldoNetoCliente : null;
 
   // Cargar clientes activos y listas de precios
   const cargarDatos = async () => {
@@ -94,18 +154,42 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
   };
 
   // Cargar clientes eliminados
-  const cargarEliminados = async () => {
+  const cargarEliminados = useCallback(async () => {
     const { data } = await supabase
       .from('clientes')
       .select('*')
       .eq('eliminado', true)
       .order('nombre');
     setClientesEliminados((data as Cliente[]) || []);
-  };
+  }, []);
 
   useEffect(() => {
-    cargarDatos();
+    let cancelado = false;
+    Promise.resolve().then(() => {
+      if (!cancelado) void cargarDatos();
+    });
+    return () => {
+      cancelado = true;
+    };
   }, []);
+
+  useEffect(() => {
+    if (vista !== 'eliminados') return;
+    let cancelado = false;
+    Promise.resolve().then(async () => {
+      const { data } = await supabase
+        .from('clientes')
+        .select('*')
+        .eq('eliminado', true)
+        .order('nombre');
+      if (!cancelado) {
+        setClientesEliminados((data as Cliente[]) || []);
+      }
+    });
+    return () => {
+      cancelado = true;
+    };
+  }, [vista]);
 
   // Focus en input al abrir formulario
   useEffect(() => {
@@ -115,41 +199,41 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
   }, [vista]);
 
   const abrirNuevo = () => {
-    setFormData(formVacio);
-    setEditandoId(null);
-    setVista('formulario');
+    setBorradorForm({ key: 'nuevo', data: formVacio });
     setError(null);
+    navegarQuery({ clienteVista: 'nuevo' });
   };
 
   const abrirEditar = () => {
     if (!clienteSeleccionado) return;
-    setFormData({
-      nombre: clienteSeleccionado.nombre,
-      cuit: clienteSeleccionado.cuit || '',
-      direccion: clienteSeleccionado.direccion || '',
-      telefono: '',
-      email: '',
-      listaPrecioId: clienteSeleccionado.lista_precio_id || '',
+    setBorradorForm({
+      key: `editar:${clienteSeleccionado.id}`,
+      data: {
+        nombre: clienteSeleccionado.nombre,
+        cuit: clienteSeleccionado.cuit || '',
+        direccion: clienteSeleccionado.direccion || '',
+        telefono: '',
+        email: '',
+        listaPrecioId: clienteSeleccionado.lista_precio_id || '',
+      },
     });
-    setEditandoId(clienteSeleccionado.id);
-    setVista('formulario');
     setError(null);
+    navegarQuery({ clienteVista: 'editar' });
   };
 
-  const abrirEliminados = async () => {
-    await cargarEliminados();
-    setVista('eliminados');
+  const abrirEliminados = () => {
     setError(null);
+    navegarQuery({ clienteVista: 'eliminados' });
   };
 
   const cancelar = () => {
-    setVista('selector');
-    setFormData(formVacio);
-    setEditandoId(null);
+    setBorradorForm(null);
     setError(null);
+    navegarQuery({ clienteVista: null });
   };
 
-  const guardar = async () => {
+  const guardar = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     if (!formData.nombre.trim()) {
       setError('El nombre o razón social es obligatorio');
       return;
@@ -210,12 +294,11 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
       }
 
       await cargarDatos();
-      setVista('selector');
-      setFormData(formVacio);
-      setEditandoId(null);
-    } catch (err: any) {
+      setBorradorForm(null);
+      navegarQuery({ clienteVista: null });
+    } catch (err: unknown) {
       console.error(err);
-      setError(err.message || 'Error al guardar cliente. Intentá de nuevo.');
+      setError(obtenerMensajeError(err, 'Error al guardar cliente. Intentá de nuevo.'));
     } finally {
       setGuardando(false);
     }
@@ -251,13 +334,14 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
     <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-4">
       {/* Encabezado */}
       <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-        <h3 className="text-xs font-bold text-slate-500 uppercase tracking-widest">
+        <h2 className="text-xs font-bold text-slate-700 uppercase tracking-widest">
           Cliente
-        </h3>
+        </h2>
         {vista === 'selector' && (
           <button
+            type="button"
             onClick={abrirEliminados}
-            className="text-[11px] text-slate-400 hover:text-slate-600 transition-colors"
+            className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 transition-colors px-2 py-1.5 min-h-[34px] rounded cursor-pointer"
           >
             Ver eliminados
           </button>
@@ -266,7 +350,7 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
 
       {/* Mensaje de error */}
       {error && (
-        <div className="p-2.5 bg-red-50 border border-red-200 rounded text-red-700 text-xs font-semibold">
+        <div role="alert" className="p-2.5 bg-red-50 border border-red-200 rounded text-red-800 text-xs font-semibold">
           {error}
         </div>
       )}
@@ -300,10 +384,11 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
               ))}
             </select>
             <button
+              type="button"
               onClick={abrirNuevo}
-              className="bg-blue-900 hover:bg-blue-800 text-white px-3 py-2 rounded text-xs font-bold transition-colors flex items-center gap-1 shrink-0 cursor-pointer shadow-xs"
+              className="bg-blue-900 hover:bg-blue-800 text-white px-3 py-2 min-h-[38px] rounded text-xs font-bold transition-colors flex items-center gap-1 shrink-0 cursor-pointer shadow-xs"
             >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true">
                 <line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" />
               </svg>
               <span>Nuevo</span>
@@ -314,14 +399,14 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
           {clienteSeleccionado && (
             <div className="mt-3 bg-slate-50 border border-slate-200 rounded p-3 text-xs">
               <div className="flex items-start justify-between gap-2">
-                <div className="space-y-0.5">
+                <div className="space-y-0.5 min-w-0">
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <p className="font-bold text-slate-900 text-sm">{clienteSeleccionado.nombre}</p>
                     {clienteSeleccionado.lista_precio_id && (() => {
                       const lp = listasPrecios.find((l) => l.id === clienteSeleccionado.lista_precio_id);
                       if (!lp) return null;
                       return (
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                        <span className="text-[11px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
                           {lp.nombre}
                         </span>
                       );
@@ -329,28 +414,33 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
                   </div>
 
                   {clienteSeleccionado.cuit && (
-                    <p className="text-slate-500 font-mono">CUIT: {clienteSeleccionado.cuit}</p>
+                    <p className="text-slate-600 font-mono">CUIT: {clienteSeleccionado.cuit}</p>
                   )}
                   {clienteSeleccionado.direccion && (
-                    <p className="text-slate-600">{clienteSeleccionado.direccion}</p>
+                    <p className="text-slate-700">{clienteSeleccionado.direccion}</p>
+                  )}
+                  {(clienteSeleccionado.telefono || clienteSeleccionado.email) && (
+                    <p className="text-slate-600">
+                      {[clienteSeleccionado.telefono, clienteSeleccionado.email].filter(Boolean).join(' • ')}
+                    </p>
                   )}
 
                   {/* Badge de Saldo Neto */}
-                  {saldoNetoCliente !== null && (
+                  {saldoVisible !== null && (
                     <div className="pt-1.5 flex items-center gap-1.5 flex-wrap">
                       <span
                         className={`text-[11px] font-mono font-bold px-2 py-0.5 rounded ${
-                          saldoNetoCliente < 0
+                          saldoVisible < 0
                             ? 'bg-red-100 text-red-700'
-                            : saldoNetoCliente > 0
+                            : saldoVisible > 0
                             ? 'bg-emerald-100 text-emerald-800'
                             : 'bg-slate-100 text-slate-600'
                         }`}
                       >
-                        {saldoNetoCliente < 0
-                          ? `⚠️ Saldo Deudor: -$${Math.abs(saldoNetoCliente).toLocaleString('es-AR', { minimumFractionDigits: 2 })}`
-                          : saldoNetoCliente > 0
-                          ? `✓ Saldo a Favor: +$${saldoNetoCliente.toLocaleString('es-AR', { minimumFractionDigits: 2 })}`
+                        {saldoVisible < 0
+                          ? `Saldo Deudor: -$${Math.abs(saldoVisible).toLocaleString('es-AR', { minimumFractionDigits: 2 })}`
+                          : saldoVisible > 0
+                          ? `Saldo a Favor: +$${saldoVisible.toLocaleString('es-AR', { minimumFractionDigits: 2 })}`
                           : 'Cuenta al día ($0,00)'}
                       </span>
                     </div>
@@ -359,9 +449,11 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
 
                 <div className="flex items-center gap-1 shrink-0">
                   <button
+                    type="button"
                     onClick={abrirEditar}
-                    className="text-blue-600 hover:text-blue-800 p-1.5 rounded hover:bg-blue-50 transition-colors cursor-pointer"
+                    className="text-blue-700 hover:text-blue-900 p-2 min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded hover:bg-blue-50 transition-colors cursor-pointer"
                     title="Editar cliente"
+                    aria-label={`Editar datos de ${clienteSeleccionado.nombre}`}
                   >
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                       <path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
@@ -370,26 +462,30 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
                   </button>
                   {!confirmarEliminar ? (
                     <button
+                      type="button"
                       onClick={() => setConfirmarEliminar(true)}
-                      className="text-red-500 hover:text-red-700 p-1.5 rounded hover:bg-red-50 transition-colors cursor-pointer"
+                      className="text-red-600 hover:text-red-800 p-2 min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded hover:bg-red-50 transition-colors cursor-pointer"
                       title="Eliminar cliente"
+                      aria-label={`Eliminar cliente ${clienteSeleccionado.nombre}`}
                     >
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                         <polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2" />
                       </svg>
                     </button>
                   ) : (
                     <div className="flex items-center gap-1 ml-1">
                       <button
+                        type="button"
                         onClick={eliminar}
                         disabled={guardando}
-                        className="text-xs bg-red-600 hover:bg-red-700 text-white px-2 py-1 rounded font-bold transition-colors disabled:opacity-50 cursor-pointer"
+                        className="text-xs bg-red-700 hover:bg-red-800 text-white px-2.5 py-1.5 min-h-[34px] rounded font-bold transition-colors disabled:opacity-50 cursor-pointer"
                       >
                         {guardando ? '...' : 'Confirmar'}
                       </button>
                       <button
+                        type="button"
                         onClick={() => setConfirmarEliminar(false)}
-                        className="text-xs text-slate-600 hover:text-slate-800 px-2 py-1 rounded transition-colors cursor-pointer"
+                        className="text-xs text-slate-700 hover:text-slate-900 px-2.5 py-1.5 min-h-[34px] rounded transition-colors cursor-pointer"
                       >
                         No
                       </button>
@@ -404,50 +500,51 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
 
       {/* ===== VISTA FORMULARIO (Crear / Editar) ===== */}
       {vista === 'formulario' && (
-        <div className="space-y-3">
+        <form onSubmit={guardar} className="space-y-3">
           <p className="text-xs font-bold text-slate-800 uppercase tracking-wider">
             {editandoId ? 'Editar Cliente' : 'Nuevo Cliente'}
           </p>
 
           <div className="space-y-3">
             <div>
-              <label htmlFor="facturador-cliente-nombre" className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+              <label htmlFor="facturador-cliente-nombre" className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
                 Nombre / Razón Social *
               </label>
               <input
                 id="facturador-cliente-nombre"
                 ref={inputRef}
                 type="text"
+                required
                 value={formData.nombre}
-                onChange={(e) => setFormData({ ...formData, nombre: e.target.value })}
+                onChange={(e) => actualizarCampoForm({ nombre: e.target.value })}
                 placeholder="Ej: Distribuidora Automotriz Norte S.A."
                 className={inputClase}
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-3">
               <div>
-                <label htmlFor="facturador-cliente-cuit" className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                <label htmlFor="facturador-cliente-cuit" className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
                   CUIT / CUIL
                 </label>
                 <input
                   id="facturador-cliente-cuit"
                   type="text"
                   value={formData.cuit}
-                  onChange={(e) => setFormData({ ...formData, cuit: e.target.value })}
+                  onChange={(e) => actualizarCampoForm({ cuit: e.target.value })}
                   placeholder="Ej: 30-12345678-9"
                   className={inputClase}
                 />
               </div>
 
               <div>
-                <label htmlFor="facturador-cliente-lista" className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                <label htmlFor="facturador-cliente-lista" className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
                   Lista de Precios Predeterminada
                 </label>
                 <select
                   id="facturador-cliente-lista"
                   value={formData.listaPrecioId}
-                  onChange={(e) => setFormData({ ...formData, listaPrecioId: e.target.value })}
+                  onChange={(e) => actualizarCampoForm({ listaPrecioId: e.target.value })}
                   className={`${inputClase} bg-white`}
                 >
                   <option value="">-- Predeterminada General --</option>
@@ -461,14 +558,14 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
             </div>
 
             <div>
-              <label htmlFor="facturador-cliente-dir" className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
-                Dirección / Contacto
+              <label htmlFor="facturador-cliente-dir" className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                Dirección
               </label>
               <input
                 id="facturador-cliente-dir"
                 type="text"
                 value={formData.direccion}
-                onChange={(e) => setFormData({ ...formData, direccion: e.target.value })}
+                onChange={(e) => actualizarCampoForm({ direccion: e.target.value })}
                 placeholder="Ej: Av. Rivadavia 1234, CABA"
                 className={inputClase}
               />
@@ -476,28 +573,28 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label htmlFor="facturador-cliente-tel" className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                <label htmlFor="facturador-cliente-tel" className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
                   Teléfono / WhatsApp
                 </label>
                 <input
                   id="facturador-cliente-tel"
                   type="text"
                   value={formData.telefono}
-                  onChange={(e) => setFormData({ ...formData, telefono: e.target.value })}
+                  onChange={(e) => actualizarCampoForm({ telefono: e.target.value })}
                   placeholder="Ej: 11 2345-6789"
                   className={inputClase}
                 />
               </div>
               <div>
-                <label htmlFor="facturador-cliente-email" className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                <label htmlFor="facturador-cliente-email" className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
                   Email
                 </label>
                 <input
                   id="facturador-cliente-email"
                   type="email"
                   value={formData.email}
-                  onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                  placeholder="Ej: contacto@empresa.com"
+                  onChange={(e) => actualizarCampoForm({ email: e.target.value })}
+                  placeholder="ej@empresa.com"
                   className={inputClase}
                 />
               </div>
@@ -508,20 +605,19 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
             <button
               type="button"
               onClick={cancelar}
-              className="px-3.5 py-1.5 text-xs font-semibold text-slate-600 hover:text-slate-800 bg-slate-100 hover:bg-slate-200 rounded transition-colors cursor-pointer"
+              className="px-3.5 py-1.5 min-h-[38px] text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded transition-colors cursor-pointer"
             >
               Cancelar
             </button>
             <button
-              type="button"
-              onClick={guardar}
+              type="submit"
               disabled={guardando}
-              className="px-4 py-1.5 text-xs font-bold text-white bg-blue-900 hover:bg-blue-800 rounded transition-colors disabled:opacity-50 cursor-pointer shadow-xs"
+              className="px-4 py-1.5 min-h-[38px] text-xs font-bold text-white bg-blue-900 hover:bg-blue-800 rounded transition-colors disabled:opacity-50 cursor-pointer shadow-xs"
             >
               {guardando ? 'Guardando...' : (editandoId ? 'Guardar Cambios' : 'Crear Cliente')}
             </button>
           </div>
-        </div>
+        </form>
       )}
 
       {/* ===== VISTA ELIMINADOS ===== */}
@@ -531,7 +627,7 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
             Clientes en Papelera
           </p>
           {clientesEliminados.length === 0 ? (
-            <p className="text-xs text-slate-400 py-3 text-center italic">
+            <p className="text-xs text-slate-600 py-3 text-center italic">
               No hay clientes en la papelera.
             </p>
           ) : (
@@ -542,16 +638,24 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
                   className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded px-3 py-2 text-xs"
                 >
                   <div>
-                    <span className="font-bold text-slate-700">{c.nombre}</span>
-                    {c.cuit && <span className="text-slate-400 ml-2 font-mono">({c.cuit})</span>}
+                    <span className="font-bold text-slate-800">{c.nombre}</span>
+                    {c.cuit && <span className="text-slate-600 ml-2 font-mono">({c.cuit})</span>}
                   </div>
                   <button
+                    type="button"
                     onClick={async () => {
-                      await supabase.from('clientes').update({ eliminado: false }).eq('id', c.id);
+                      const { error: errRestore } = await supabase
+                        .from('clientes')
+                        .update({ eliminado: false })
+                        .eq('id', c.id);
+                      if (errRestore) {
+                        setError('No se pudo restaurar el cliente.');
+                        return;
+                      }
                       await cargarDatos();
                       await cargarEliminados();
                     }}
-                    className="text-xs text-green-700 hover:text-green-800 font-bold cursor-pointer"
+                    className="text-xs text-green-700 hover:text-green-800 font-bold cursor-pointer px-2 py-1.5 min-h-[34px]"
                   >
                     Restaurar
                   </button>
@@ -560,8 +664,9 @@ export default function SelectorCliente({ clienteSeleccionado, onSeleccionar }: 
             </div>
           )}
           <button
-            onClick={() => setVista('selector')}
-            className="w-full py-1.5 text-xs text-slate-600 bg-slate-100 hover:bg-slate-200 rounded font-semibold transition-colors cursor-pointer"
+            type="button"
+            onClick={cancelar}
+            className="w-full py-2 min-h-[38px] text-xs text-slate-700 bg-slate-100 hover:bg-slate-200 rounded font-semibold transition-colors cursor-pointer"
           >
             Volver al Selector
           </button>

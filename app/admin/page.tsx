@@ -3,116 +3,131 @@
 import { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import { supabase } from '@/lib/supabase';
-import { generarPDF } from '@/lib/generarPDF';
+import { fetchAllRows } from '@/lib/supabase-pagination';
 import { formatearCodigo } from '@/lib/codigos';
 import { calcularResumenCuentaCliente } from '@/lib/cuentas-corrientes';
-import type { Pedido, Cliente, Presupuesto, Pago, MovimientoSaldo } from '@/lib/types';
+import type { Pedido, Cliente, Pago, MovimientoSaldo } from '@/lib/types';
+
+interface DashboardState {
+  metricas: {
+    pedidosPendientes: number;
+    totalPedidos: number;
+    clientesConDeuda: number;
+    totalClientes: number;
+    montoTotalDeuda: number;
+    facturacionMes: number;
+    saldoAFavorTotal: number;
+    totalFiltros: number;
+    totalVehiculos: number;
+  };
+  ultimosPedidos: Pedido[];
+  topClientesDeuda: { cliente: Cliente; deuda: number }[];
+}
 
 export default function AdminDashboardPage() {
   const [cargando, setCargando] = useState(true);
-  const [metricas, setMetricas] = useState({
-    pedidosPendientes: 0,
-    totalPedidos: 0,
-    clientesConDeuda: 0,
-    totalClientes: 0,
-    montoTotalDeuda: 0,
-    facturacionMes: 0,
-    saldoAFavorTotal: 0,
-    totalFiltros: 0,
-    totalVehiculos: 0,
-    totalPresupuestos: 0,
+  const [errorCarga, setErrorCarga] = useState<string | null>(null);
+  const [dashboard, setDashboard] = useState<DashboardState>({
+    metricas: {
+      pedidosPendientes: 0,
+      totalPedidos: 0,
+      clientesConDeuda: 0,
+      totalClientes: 0,
+      montoTotalDeuda: 0,
+      facturacionMes: 0,
+      saldoAFavorTotal: 0,
+      totalFiltros: 0,
+      totalVehiculos: 0,
+    },
+    ultimosPedidos: [],
+    topClientesDeuda: [],
   });
 
-  const [ultimosPedidos, setUltimosPedidos] = useState<Pedido[]>([]);
-  const [topClientesDeuda, setTopClientesDeuda] = useState<{ cliente: Cliente; deuda: number }[]>([]);
-  const [ultimosPresupuestos, setUltimosPresupuestos] = useState<Presupuesto[]>([]);
-
-  const cargarDashboard = useCallback(async () => {
-    setCargando(true);
-    try {
-      // 1. Clientes
-      const { data: dbClientes } = await supabase.from('clientes').select('*').eq('eliminado', false);
-      const clientes = (dbClientes as Cliente[]) || [];
-
-      // 2. Pedidos no cancelados ni en papelera
-      const { data: dbPedidos } = await supabase
-        .from('pedidos')
-        .select('*, cliente:clientes(*), items:items_pedido(*)')
-        .or('eliminado.is.null,eliminado.eq.false')
-        .order('created_at', { ascending: false });
-      const pedidos = ((dbPedidos as Pedido[]) || []).filter((p) => !p.eliminado);
-
-      // 3. Pagos
-      const { data: dbPagos } = await supabase.from('pagos').select('*');
-      const pagos = dbPagos || [];
-
-      // 4. Movimientos saldo
-      const { data: dbSaldo } = await supabase.from('movimientos_saldo').select('*');
-      const saldoMovs = dbSaldo || [];
-
-      // 5. Presupuestos
-      const { data: dbPresupuestos } = await supabase
-        .from('presupuestos')
-        .select('*, cliente:clientes(*), items:items_presupuesto(*)')
-        .order('created_at', { ascending: false });
-      const listaPresupuestos = (dbPresupuestos as Presupuesto[]) || [];
-      setUltimosPresupuestos(listaPresupuestos.slice(0, 5));
-
-      // 6. Cantidad de filtros y vehículos
-      const { count: countFiltros } = await supabase
+  const obtenerDashboard = useCallback(async (): Promise<DashboardState> => {
+    const [
+      clientes,
+      todosPedidos,
+      pagos,
+      saldoMovs,
+      resCountFiltros,
+      resCountVehiculos,
+    ] = await Promise.all([
+      fetchAllRows<Cliente>('clientes', {
+        applyFilter: (q) => q.eq('eliminado', false),
+      }),
+      fetchAllRows<Pedido>('pedidos', {
+        orderBy: 'created_at',
+        ascending: false,
+        applyFilter: (q) => q.or('eliminado.is.null,eliminado.eq.false'),
+      }),
+      fetchAllRows<Pago>('pagos'),
+      fetchAllRows<MovimientoSaldo>('movimientos_saldo'),
+      supabase
         .from('Tabla A')
         .select('*', { count: 'exact', head: true })
-        .or('eliminado.is.null,eliminado.eq.false');
-
-      const { count: countVehiculos } = await supabase
+        .or('eliminado.is.null,eliminado.eq.false'),
+      supabase
         .from('Tabla B')
         .select('*', { count: 'exact', head: true })
-        .or('eliminado.is.null,eliminado.eq.false');
+        .or('eliminado.is.null,eliminado.eq.false'),
+    ]);
 
-      // Facturación del mes actual
-      const ahora = new Date();
-      const mesActual = ahora.getMonth();
-      const anioActual = ahora.getFullYear();
+    if (resCountFiltros.error) {
+      throw new Error(`Error al contar filtros: ${resCountFiltros.error.message}`);
+    }
+    if (resCountVehiculos.error) {
+      throw new Error(`Error al contar vehículos: ${resCountVehiculos.error.message}`);
+    }
 
-      const facturacionMes = pedidos
-        .filter((p) => {
-          if (p.estado === 'cancelado') return false;
-          const f = new Date(p.created_at);
-          return f.getMonth() === mesActual && f.getFullYear() === anioActual;
-        })
-        .reduce((sum, p) => sum + Number(p.total || 0), 0);
+    const clientesMap = new Map<string, Cliente>(clientes.map((c) => [c.id, c]));
+    const pedidos = todosPedidos
+      .filter((p) => !p.eliminado)
+      .map((p) => ({
+        ...p,
+        cliente: clientesMap.get(p.cliente_id),
+      }));
 
-      // Calcular Saldo Neto Unificado por cliente mediante motor central FIFO
-      let montoTotalDeuda = 0;
-      let saldoTotalAFavor = 0;
-      const rankingDeuda: { cliente: Cliente; deuda: number }[] = [];
+    const ahora = new Date();
+    const mesActual = ahora.getMonth();
+    const anioActual = ahora.getFullYear();
 
-      clientes.forEach((c) => {
-        const pedsCli = (pedidos as Pedido[]).filter((p) => p.cliente_id === c.id);
-        const pagosCli = (pagos as Pago[]).filter((p) => p.cliente_id === c.id);
-        const movsCli = (saldoMovs as MovimientoSaldo[]).filter((m) => m.cliente_id === c.id);
+    const facturacionMes = pedidos
+      .filter((p) => {
+        if (p.estado === 'cancelado') return false;
+        const f = new Date(p.created_at);
+        return f.getMonth() === mesActual && f.getFullYear() === anioActual;
+      })
+      .reduce((sum, p) => sum + Number(p.total || 0), 0);
 
-        const res = calcularResumenCuentaCliente({
-          pedidos: pedsCli,
-          pagos: pagosCli,
-          movimientosSaldo: movsCli,
-        });
+    let montoTotalDeuda = 0;
+    let saldoTotalAFavor = 0;
+    const rankingDeuda: { cliente: Cliente; deuda: number }[] = [];
 
-        if (res.saldoNeto < 0) {
-          const deuda = res.deudaTotal;
-          montoTotalDeuda += deuda;
-          rankingDeuda.push({ cliente: c, deuda });
-        } else if (res.saldoNeto > 0) {
-          saldoTotalAFavor += res.saldoAFavor;
-        }
+    clientes.forEach((c) => {
+      const pedsCli = pedidos.filter((p) => p.cliente_id === c.id);
+      const pagosCli = pagos.filter((p) => p.cliente_id === c.id);
+      const movsCli = saldoMovs.filter((m) => m.cliente_id === c.id);
+
+      const res = calcularResumenCuentaCliente({
+        pedidos: pedsCli,
+        pagos: pagosCli,
+        movimientosSaldo: movsCli,
       });
 
-      rankingDeuda.sort((a, b) => b.deuda - a.deuda);
+      if (res.saldoNeto < 0) {
+        const deuda = res.deudaTotal;
+        montoTotalDeuda += deuda;
+        rankingDeuda.push({ cliente: c, deuda });
+      } else if (res.saldoNeto > 0) {
+        saldoTotalAFavor += res.saldoAFavor;
+      }
+    });
 
-      // Pedidos pendientes
-      const pendientes = pedidos.filter((p) => p.estado === 'pendiente').length;
+    rankingDeuda.sort((a, b) => b.deuda - a.deuda);
+    const pendientes = pedidos.filter((p) => p.estado === 'pendiente').length;
 
-      setMetricas({
+    return {
+      metricas: {
         pedidosPendientes: pendientes,
         totalPedidos: pedidos.length,
         clientesConDeuda: rankingDeuda.length,
@@ -120,58 +135,79 @@ export default function AdminDashboardPage() {
         montoTotalDeuda,
         facturacionMes,
         saldoAFavorTotal: saldoTotalAFavor,
-        totalFiltros: countFiltros || 0,
-        totalVehiculos: countVehiculos || 0,
-        totalPresupuestos: listaPresupuestos.length,
-      });
+        totalFiltros: resCountFiltros.count || 0,
+        totalVehiculos: resCountVehiculos.count || 0,
+      },
+      ultimosPedidos: pedidos.slice(0, 5),
+      topClientesDeuda: rankingDeuda.slice(0, 5),
+    };
+  }, []);
 
-      setUltimosPedidos(pedidos.slice(0, 5));
-      setTopClientesDeuda(rankingDeuda.slice(0, 5));
-    } catch (err) {
+  const cargarDashboard = useCallback(async () => {
+    setCargando(true);
+    setErrorCarga(null);
+    try {
+      const datos = await obtenerDashboard();
+      setDashboard(datos);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error al cargar el panel de control';
       console.error('Error al cargar dashboard:', err);
+      setErrorCarga(msg);
     } finally {
       setCargando(false);
     }
-  }, []);
+  }, [obtenerDashboard]);
 
   useEffect(() => {
-    cargarDashboard();
-  }, [cargarDashboard]);
-
-  const handleDescargarPDF = async (p: Presupuesto) => {
-    if (!p.cliente) return;
-    try {
-      const itemsFactura = (p.items || []).map((it, idx) => ({
-        id: String(idx),
-        codigo_fhl: it.codigo_fhl,
-        cantidad: it.cantidad,
-        precioUnitario: it.precio_unitario,
-      }));
-
-      await generarPDF({
-        cliente: p.cliente,
-        items: itemsFactura,
-        observaciones: p.observaciones || '',
-        numeroPresupuesto: formatearCodigo(p.numero_secuencial || p.numero, p.created_at),
-        validezDias: p.validez_dias,
-        fechaCreacion: p.created_at,
-        pedidoId: p.pedido_id || p.id,
+    let cancelado = false;
+    obtenerDashboard()
+      .then((datos) => {
+        if (cancelado) return;
+        setDashboard(datos);
+        setErrorCarga(null);
+      })
+      .catch((err: unknown) => {
+        if (cancelado) return;
+        const msg = err instanceof Error ? err.message : 'Error al cargar el panel de control';
+        console.error('Error al cargar dashboard:', err);
+        setErrorCarga(msg);
+      })
+      .finally(() => {
+        if (!cancelado) setCargando(false);
       });
-    } catch (err) {
-      console.error(err);
-    }
-  };
+    return () => {
+      cancelado = true;
+    };
+  }, [obtenerDashboard]);
 
   if (cargando) {
     return (
-      <div className="py-20 flex flex-col items-center justify-center gap-3">
-        <div className="h-8 w-8 border-[3px] border-blue-900 border-t-transparent rounded-full animate-spin" />
-        <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">
+      <div className="py-20 flex flex-col items-center justify-center gap-3" role="status" aria-live="polite">
+        <div className="h-8 w-8 border-[3px] border-blue-900 border-t-transparent rounded-full animate-spin motion-reduce:animate-none" aria-hidden="true" />
+        <p className="text-xs font-bold text-slate-600 uppercase tracking-wider">
           Cargando panel de control...
         </p>
       </div>
     );
   }
+
+  if (errorCarga) {
+    return (
+      <div className="bg-white rounded-xl border border-red-200 p-8 text-center space-y-4 max-w-lg mx-auto my-12" role="alert">
+        <h1 className="text-base font-bold text-red-700">Error al cargar el Dashboard</h1>
+        <p className="text-xs text-slate-600">{errorCarga}</p>
+        <button
+          type="button"
+          onClick={cargarDashboard}
+          className="min-h-[40px] px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-lg text-xs font-bold cursor-pointer"
+        >
+          Reintentar
+        </button>
+      </div>
+    );
+  }
+
+  const { metricas, ultimosPedidos, topClientesDeuda } = dashboard;
 
   const modulosPrincipales = [
     {
@@ -179,7 +215,6 @@ export default function AdminDashboardPage() {
       descripcion: 'Gestión de filtros (Tabla A), vehículos (Tabla B), fotos WebP e importador Excel/CSV.',
       badge: `${metricas.totalFiltros} Filtros • ${metricas.totalVehiculos} Vehículos`,
       href: '/admin/productos',
-      color: 'from-blue-900 to-indigo-950',
       icono: (
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
           <path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z" />
@@ -194,7 +229,6 @@ export default function AdminDashboardPage() {
       descripcion: 'Fichas individuales, saldos a favor, historial de pagos, deudas y precios especiales.',
       badge: `${metricas.totalClientes} Clientes (${metricas.clientesConDeuda} con deuda)`,
       href: '/admin/clientes',
-      color: 'from-slate-800 to-slate-950',
       icono: (
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
           <path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2" />
@@ -210,7 +244,6 @@ export default function AdminDashboardPage() {
       descripcion: 'Control de estados (pendiente/confirmado/entregado), cobranzas, deudas y comprobantes PDF.',
       badge: `${metricas.totalPedidos} Pedidos (${metricas.pedidosPendientes} pendientes)`,
       href: '/admin/pedidos',
-      color: 'from-blue-800 to-blue-950',
       icono: (
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
           <path d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2" />
@@ -225,7 +258,6 @@ export default function AdminDashboardPage() {
       descripcion: 'Cotizador y creador rápido de pedidos con autocompletado y descarga inmediata de PDF.',
       badge: 'Emisión Rápida',
       href: '/admin/facturador',
-      color: 'from-green-700 to-emerald-900',
       icono: (
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
           <circle cx="12" cy="12" r="10" />
@@ -240,7 +272,6 @@ export default function AdminDashboardPage() {
       descripcion: 'Tarifas comerciales directas, importación de Excel (2 columnas), edición por filtro y aumentos por %.',
       badge: 'Tarifas & Excel',
       href: '/admin/listas-precios',
-      color: 'from-amber-700 to-amber-900',
       icono: (
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
           <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z" />
@@ -250,11 +281,24 @@ export default function AdminDashboardPage() {
       linkText: 'Ver Listas',
     },
     {
+      titulo: 'Estadísticas & Reportes',
+      descripcion: 'Ventas por filtro y período, clientes que más/menos compran, velocidad de pago, cobranzas y salud del sistema.',
+      badge: 'Analítica & Excel',
+      href: '/admin/estadisticas',
+      icono: (
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+          <line x1="18" y1="20" x2="18" y2="10" />
+          <line x1="12" y1="20" x2="12" y2="4" />
+          <line x1="6" y1="20" x2="6" y2="14" />
+        </svg>
+      ),
+      linkText: 'Ver Estadísticas',
+    },
+    {
       titulo: 'Auditoría IA de Catálogo',
       descripcion: 'Control de calidad con IA para precios, dimensiones, códigos e importaciones de Excel.',
       badge: 'IA Nemotron Nano',
       href: '/admin/auditoria',
-      color: 'from-indigo-900 to-slate-900',
       icono: (
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
           <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
@@ -266,24 +310,23 @@ export default function AdminDashboardPage() {
 
   return (
     <div className="space-y-8">
-      
-      {/* Encabezado Principal */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-widest">
             FHL Filtros — Panel de Control
           </span>
-          <h2 className="text-3xl font-black text-slate-900 tracking-tight">
+          <h1 className="text-3xl font-bold text-slate-900 tracking-tight">
             Dashboard General
-          </h2>
-          <p className="text-xs text-slate-500 font-medium mt-1">
+          </h1>
+          <p className="text-xs text-slate-600 font-medium mt-1">
             Centro de control unificado: navegá directamente a cualquier módulo de administración.
           </p>
         </div>
 
         <button
+          type="button"
           onClick={cargarDashboard}
-          className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md text-xs font-bold transition-colors flex items-center gap-1.5 self-start sm:self-auto cursor-pointer"
+          className="min-h-[40px] px-3.5 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-md text-xs font-bold transition-colors flex items-center gap-1.5 self-start sm:self-auto cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
             <polyline points="23 4 23 10 17 10" />
@@ -295,9 +338,12 @@ export default function AdminDashboardPage() {
 
       {/* KPI STATS BAR */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-xl p-5 border border-slate-200 shadow-xs flex flex-col justify-between">
+        <Link
+          href="/admin/estadisticas?periodo=este_mes"
+          className="bg-white rounded-xl p-5 border border-slate-200 shadow-xs hover:border-blue-400 hover:shadow-sm transition-all flex flex-col justify-between group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+        >
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+            <span className="text-[11px] font-bold text-slate-600 group-hover:text-blue-900 uppercase tracking-wider transition-colors">
               Facturación del Mes
             </span>
             <div className="p-2 rounded-lg bg-emerald-50 text-emerald-700">
@@ -308,18 +354,21 @@ export default function AdminDashboardPage() {
             </div>
           </div>
           <div className="mt-3">
-            <span className="text-2xl font-black font-mono text-slate-900 block">
+            <span className="text-2xl font-bold font-mono text-slate-900 block">
               ${metricas.facturacionMes.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </span>
-            <span className="text-xs text-slate-400 font-medium mt-0.5 block">
-              Mes en curso
+            <span className="text-xs text-slate-600 font-medium mt-0.5 block">
+              Mes en curso • Ver detalle →
             </span>
           </div>
-        </div>
+        </Link>
 
-        <div className="bg-white rounded-xl p-5 border border-slate-200 shadow-xs flex flex-col justify-between">
+        <Link
+          href="/admin/clientes?estado=con_deuda"
+          className="bg-white rounded-xl p-5 border border-slate-200 shadow-xs hover:border-blue-400 hover:shadow-sm transition-all flex flex-col justify-between group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+        >
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+            <span className="text-[11px] font-bold text-slate-600 group-hover:text-blue-900 uppercase tracking-wider transition-colors">
               Deuda por Cobrar
             </span>
             <div className="p-2 rounded-lg bg-red-50 text-red-700">
@@ -331,18 +380,21 @@ export default function AdminDashboardPage() {
             </div>
           </div>
           <div className="mt-3">
-            <span className="text-2xl font-black font-mono text-red-600 block">
+            <span className="text-2xl font-bold font-mono text-red-700 block">
               ${metricas.montoTotalDeuda.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </span>
-            <span className="text-xs text-slate-400 font-medium mt-0.5 block">
-              {metricas.clientesConDeuda} {metricas.clientesConDeuda === 1 ? 'cliente' : 'clientes'} con saldo
+            <span className="text-xs text-slate-600 font-medium mt-0.5 block">
+              {metricas.clientesConDeuda} {metricas.clientesConDeuda === 1 ? 'cliente' : 'clientes'} con saldo →
             </span>
           </div>
-        </div>
+        </Link>
 
-        <div className="bg-white rounded-xl p-5 border border-slate-200 shadow-xs flex flex-col justify-between">
+        <Link
+          href="/admin/clientes?estado=con_saldo"
+          className="bg-white rounded-xl p-5 border border-slate-200 shadow-xs hover:border-blue-400 hover:shadow-sm transition-all flex flex-col justify-between group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+        >
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+            <span className="text-[11px] font-bold text-slate-600 group-hover:text-blue-900 uppercase tracking-wider transition-colors">
               Saldo a Favor Clientes
             </span>
             <div className="p-2 rounded-lg bg-blue-50 text-blue-900">
@@ -353,21 +405,24 @@ export default function AdminDashboardPage() {
             </div>
           </div>
           <div className="mt-3">
-            <span className="text-2xl font-black font-mono text-blue-900 block">
+            <span className="text-2xl font-bold font-mono text-blue-900 block">
               ${metricas.saldoAFavorTotal.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </span>
-            <span className="text-xs text-slate-400 font-medium mt-0.5 block">
-              Crédito a favor acumulado
+            <span className="text-xs text-slate-600 font-medium mt-0.5 block">
+              Crédito a favor acumulado →
             </span>
           </div>
-        </div>
+        </Link>
 
-        <div className="bg-white rounded-xl p-5 border border-slate-200 shadow-xs flex flex-col justify-between">
+        <Link
+          href="/admin/pedidos?estado=pendiente"
+          className="bg-white rounded-xl p-5 border border-slate-200 shadow-xs hover:border-blue-400 hover:shadow-sm transition-all flex flex-col justify-between group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+        >
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+            <span className="text-[11px] font-bold text-slate-600 group-hover:text-blue-900 uppercase tracking-wider transition-colors">
               Pedidos Pendientes
             </span>
-            <div className="p-2 rounded-lg bg-amber-50 text-amber-700">
+            <div className="p-2 rounded-lg bg-amber-50 text-amber-800">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
                 <circle cx="12" cy="12" r="10" />
                 <polyline points="12 6 12 12 16 14" />
@@ -375,23 +430,23 @@ export default function AdminDashboardPage() {
             </div>
           </div>
           <div className="mt-3">
-            <span className="text-2xl font-black font-mono text-amber-700 block">
+            <span className="text-2xl font-bold font-mono text-amber-800 block">
               {metricas.pedidosPendientes}
             </span>
-            <span className="text-xs text-slate-400 font-medium mt-0.5 block">
-              De {metricas.totalPedidos} pedidos totales
+            <span className="text-xs text-slate-600 font-medium mt-0.5 block">
+              De {metricas.totalPedidos} pedidos totales →
             </span>
           </div>
-        </div>
+        </Link>
       </div>
 
-      {/* SECCIÓN 1: ACCESOS DIRECTOS A TODAS LAS SECCIONES */}
+      {/* Módulos del Sistema */}
       <div className="space-y-4">
         <div className="flex items-center justify-between">
-          <h3 className="text-xs font-bold text-slate-500 uppercase tracking-widest">
+          <h2 className="text-xs font-bold text-slate-600 uppercase tracking-widest">
             Módulos del Sistema
-          </h3>
-          <span className="text-xs text-slate-400 font-medium">{modulosPrincipales.length} módulos disponibles</span>
+          </h2>
+          <span className="text-xs text-slate-600 font-medium">{modulosPrincipales.length} módulos disponibles</span>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -399,48 +454,46 @@ export default function AdminDashboardPage() {
             <Link
               key={mod.href}
               href={mod.href}
-              className="bg-white rounded-xl p-6 border border-slate-200 shadow-xs hover:shadow-md hover:border-blue-400 transition-all flex flex-col justify-between group relative overflow-hidden"
+              className="bg-white rounded-xl p-6 border border-slate-200 shadow-xs hover:shadow-md hover:border-blue-400 transition-all flex flex-col justify-between group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
             >
               <div>
-                <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center justify-between gap-2 mb-4">
                   <div className="p-3 rounded-lg bg-blue-50 text-blue-900 group-hover:bg-blue-900 group-hover:text-white transition-colors">
                     {mod.icono}
                   </div>
-                  <span className="text-[11px] font-bold text-slate-600 bg-slate-100 px-2.5 py-1 rounded-md border border-slate-200/60">
+                  <span className="text-[11px] font-bold text-slate-700 bg-slate-100 px-2.5 py-1 rounded-md border border-slate-200">
                     {mod.badge}
                   </span>
                 </div>
 
-                <h4 className="font-bold text-base text-slate-900 group-hover:text-blue-900 transition-colors">
+                <h3 className="font-bold text-base text-slate-900 group-hover:text-blue-900 transition-colors">
                   {mod.titulo}
-                </h4>
-                <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
+                </h3>
+                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
                   {mod.descripcion}
                 </p>
               </div>
 
               <div className="pt-4 mt-5 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-blue-900">
                 <span>{mod.linkText}</span>
-                <span className="group-hover:translate-x-1.5 transition-transform font-bold">→</span>
+                <span className="group-hover:translate-x-1.5 transition-transform font-bold" aria-hidden="true">→</span>
               </div>
             </Link>
           ))}
         </div>
       </div>
 
-      {/* SECCIÓN 2: TABLAS DE ACTIVIDAD RECIENTE */}
+      {/* Actividad Reciente */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        
-        {/* Últimos Pedidos (7 columnas) */}
         <div className="lg:col-span-7 bg-white rounded-xl shadow-xs border border-slate-200 overflow-hidden flex flex-col">
           <div className="p-5 border-b border-slate-100 flex items-center justify-between">
-            <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-2">
-              <span className="w-2 h-2 bg-blue-900 rounded-full" />
+            <h2 className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-2">
+              <span className="w-2 h-2 bg-blue-900 rounded-full" aria-hidden="true" />
               Últimos Pedidos
-            </h3>
+            </h2>
             <Link
               href="/admin/pedidos"
-              className="text-xs font-bold text-blue-900 hover:underline"
+              className="text-xs font-bold text-blue-900 hover:underline py-1.5 px-2 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
             >
               Ver todos ({metricas.totalPedidos}) →
             </Link>
@@ -448,12 +501,12 @@ export default function AdminDashboardPage() {
 
           <div className="flex-1 overflow-x-auto">
             {ultimosPedidos.length === 0 ? (
-              <p className="p-8 text-center text-xs text-slate-400 italic">
+              <p className="p-8 text-center text-xs text-slate-600 italic">
                 No hay pedidos registrados aún.
               </p>
             ) : (
               <table className="w-full text-xs text-left">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-bold uppercase tracking-wider">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase tracking-wider">
                   <tr>
                     <th scope="col" className="p-3">ID / Fecha</th>
                     <th scope="col" className="p-3">Cliente</th>
@@ -469,7 +522,7 @@ export default function AdminDashboardPage() {
                         <span className="font-bold text-slate-900 block font-mono">
                           #{formatearCodigo(p.numero_secuencial, p.created_at)}
                         </span>
-                        <span className="text-[11px] text-slate-400">
+                        <span className="text-[11px] text-slate-600">
                           {new Date(p.created_at).toLocaleDateString('es-AR')}
                         </span>
                       </td>
@@ -480,26 +533,26 @@ export default function AdminDashboardPage() {
                       </td>
                       <td className="p-3">
                         <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                          className={`px-2 py-0.5 rounded text-[11px] font-bold uppercase ${
                             p.estado === 'entregado'
-                              ? 'bg-green-100 text-green-800'
+                              ? 'bg-emerald-100 text-emerald-800'
                               : p.estado === 'confirmado'
-                              ? 'bg-blue-100 text-blue-800'
+                              ? 'bg-blue-100 text-blue-900'
                               : p.estado === 'cancelado'
-                              ? 'bg-slate-100 text-slate-600'
-                              : 'bg-amber-100 text-amber-800'
+                              ? 'bg-slate-100 text-slate-700'
+                              : 'bg-amber-100 text-amber-900'
                           }`}
                         >
                           {p.estado}
                         </span>
                       </td>
-                      <td className="p-3 text-right font-black font-mono text-slate-900">
+                      <td className="p-3 text-right font-bold font-mono text-slate-900">
                         ${Number(p.total || 0).toLocaleString('es-AR', { minimumFractionDigits: 2 })}
                       </td>
                       <td className="p-3 text-right">
                         <Link
                           href={`/admin/pedidos/${p.id}`}
-                          className="px-2.5 py-1 bg-slate-100 text-slate-700 hover:bg-blue-900 hover:text-white rounded font-bold text-[11px] transition-colors"
+                          className="inline-flex items-center min-h-[32px] px-3 py-1.5 bg-slate-100 text-slate-800 hover:bg-blue-900 hover:text-white rounded font-bold text-[11px] transition-colors"
                         >
                           Ver →
                         </Link>
@@ -512,16 +565,15 @@ export default function AdminDashboardPage() {
           </div>
         </div>
 
-        {/* Top Clientes con Mayor Deuda (5 columnas) */}
         <div className="lg:col-span-5 bg-white rounded-xl shadow-xs border border-slate-200 overflow-hidden flex flex-col">
           <div className="p-5 border-b border-slate-100 flex items-center justify-between">
-            <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-2">
-              <span className="w-2 h-2 bg-red-600 rounded-full" />
+            <h2 className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-2">
+              <span className="w-2 h-2 bg-red-700 rounded-full" aria-hidden="true" />
               Mayor Deuda Pendiente
-            </h3>
+            </h2>
             <Link
               href="/admin/clientes"
-              className="text-xs font-bold text-red-600 hover:underline"
+              className="text-xs font-bold text-red-700 hover:underline py-1.5 px-2 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
             >
               Ver clientes ({metricas.totalClientes}) →
             </Link>
@@ -529,7 +581,7 @@ export default function AdminDashboardPage() {
 
           <div className="p-5 flex-1 space-y-3">
             {topClientesDeuda.length === 0 ? (
-              <p className="text-xs text-slate-400 italic text-center py-6">
+              <p className="text-xs text-slate-600 italic text-center py-6">
                 No hay clientes con deudas pendientes actualmente.
               </p>
             ) : (
@@ -537,30 +589,28 @@ export default function AdminDashboardPage() {
                 <Link
                   key={cliente.id}
                   href={`/admin/clientes/${cliente.id}`}
-                  className="p-3 bg-slate-50 hover:bg-red-50/40 rounded-md border border-slate-100 hover:border-red-200 transition-all flex items-center justify-between group"
+                  className="p-3 bg-slate-50 hover:bg-red-50/40 rounded-md border border-slate-200 hover:border-red-300 transition-all flex items-center justify-between group"
                 >
                   <div>
                     <span className="font-bold text-slate-900 text-xs block group-hover:text-red-700 transition-colors">
                       {cliente.nombre}
                     </span>
-                    <span className="text-[10px] text-slate-400 font-mono">
+                    <span className="text-[11px] text-slate-600 font-mono">
                       {cliente.cuit ? `CUIT: ${cliente.cuit}` : 'Sin CUIT'}
                     </span>
                   </div>
                   <div className="text-right">
-                    <span className="font-black text-red-600 font-mono text-sm block">
+                    <span className="font-bold text-red-700 font-mono text-sm block">
                       ${deuda.toLocaleString('es-AR', { minimumFractionDigits: 2 })}
                     </span>
-                    <span className="text-[10px] text-slate-400">Ver ficha →</span>
+                    <span className="text-[11px] text-slate-600">Ver ficha →</span>
                   </div>
                 </Link>
               ))
             )}
           </div>
         </div>
-
       </div>
-
     </div>
   );
 }

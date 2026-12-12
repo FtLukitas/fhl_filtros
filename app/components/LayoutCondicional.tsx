@@ -15,7 +15,7 @@ export default function LayoutCondicional({ children }: { children: React.ReactN
   return (
     <>
       <Navbar />
-      <div className="flex-grow">{children}</div>
+      <div className="flex-1 flex flex-col">{children}</div>
       <Footer />
     </>
   );

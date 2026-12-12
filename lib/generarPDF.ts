@@ -3,6 +3,7 @@ import type { ItemFactura } from '../app/admin/facturador/components/TablaItems'
 import type { Cliente, Pedido, Pago, MovimientoSaldo } from './types';
 import { supabase } from './supabase';
 import { calcularResumenCuentaCliente } from './cuentas-corrientes';
+import { ordenarItemsPorCodigoFiltro } from './codigos';
 
 export interface DatosPresupuesto {
   cliente: Cliente;
@@ -178,9 +179,10 @@ const BORDE_TABLA: RGB = [70, 70, 70]; // Gris oscuro para líneas de corte y ta
 
 async function generarInstanciaPDF(datos: DatosPresupuesto): Promise<jsPDF> {
   const { cliente, items, observaciones, numeroPresupuesto, validezDias = 30 } = datos;
+  const itemsOrdenados = ordenarItemsPorCodigoFiltro(items);
 
   // 1. Total del Pedido Actual
-  const totalGeneral = items.reduce((sum, item) => sum + item.cantidad * item.precioUnitario, 0);
+  const totalGeneral = itemsOrdenados.reduce((sum, item) => sum + item.cantidad * item.precioUnitario, 0);
 
   // 2. Obtener Saldo Anterior / Previo del Cliente
   let saldoNetoPrevio = 0;
@@ -203,7 +205,7 @@ async function generarInstanciaPDF(datos: DatosPresupuesto): Promise<jsPDF> {
 
   const rowHeight = 7;
   const maxRowsPerPage = 21;
-  const totalPages = Math.ceil(items.length / maxRowsPerPage) || 1;
+  const totalPages = Math.ceil(itemsOrdenados.length / maxRowsPerPage) || 1;
 
   const fecha = formatearFechaComprobante(datos.fechaCreacion);
 
@@ -318,7 +320,7 @@ async function generarInstanciaPDF(datos: DatosPresupuesto): Promise<jsPDF> {
 
     // Renderizar ítems para esta página
     const startIdx = pageIdx * maxRowsPerPage;
-    const endIdx = Math.min(startIdx + maxRowsPerPage, items.length);
+    const endIdx = Math.min(startIdx + maxRowsPerPage, itemsOrdenados.length);
 
     for (let i = 0; i < maxRowsPerPage; i++) {
       const itemIdx = startIdx + i;
@@ -326,7 +328,7 @@ async function generarInstanciaPDF(datos: DatosPresupuesto): Promise<jsPDF> {
       const nextYRow = yRow + rowHeight;
 
       if (itemIdx < endIdx) {
-        const item = items[itemIdx];
+        const item = itemsOrdenados[itemIdx];
         const subtotal = item.cantidad * item.precioUnitario;
 
         // Código / Descripción
@@ -428,7 +430,7 @@ async function generarInstanciaPDF(datos: DatosPresupuesto): Promise<jsPDF> {
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(...GRIS_MEDIO);
     doc.text(
-      `${items.length} ${items.length === 1 ? 'ítem' : 'ítems'}`,
+      `${itemsOrdenados.length} ${itemsOrdenados.length === 1 ? 'ítem' : 'ítems'}`,
       110,
       yBox4 + 19,
       { align: 'right' }
@@ -557,7 +559,7 @@ async function generarInstanciaPDF(datos: DatosPresupuesto): Promise<jsPDF> {
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(...GRIS_MEDIO);
     doc.text(
-      `${items.length} ${items.length === 1 ? 'ítem' : 'ítems'}`,
+      `${itemsOrdenados.length} ${itemsOrdenados.length === 1 ? 'ítem' : 'ítems'}`,
       M + UTIL - 4,
       yBox4 + 19,
       { align: 'right' }

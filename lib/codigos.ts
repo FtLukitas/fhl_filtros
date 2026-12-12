@@ -79,3 +79,84 @@ export function formatearCodigoPresupuesto(
 ): string {
   return formatearCodigo(numero ?? idOSecuencial, fecha, numeroSecuencial);
 }
+
+interface ParsedCodigoFiltro {
+  grupo: 0 | 1;
+  num: number;
+  hasSlash: 0 | 1;
+  sub: number;
+  norm: string;
+}
+
+function parsearCodigoFiltro(codigo: string): ParsedCodigoFiltro {
+  const norm = (codigo || '').trim().toUpperCase();
+  const matchFHL = norm.match(/^FHL[-\s]?(\d+)(?:\/(\d+))?(.*)$/i);
+  const matchNumSolo = !matchFHL ? norm.match(/^(\d+)(?:\/(\d+))?$/) : null;
+  const match = matchFHL || matchNumSolo;
+
+  if (!match) {
+    return {
+      grupo: 1,
+      num: Number.MAX_SAFE_INTEGER,
+      hasSlash: 0,
+      sub: 0,
+      norm,
+    };
+  }
+
+  const num = parseInt(match[1], 10);
+  const hasSlash: 0 | 1 = match[2] !== undefined ? 1 : 0;
+  const sub = match[2] !== undefined ? parseInt(match[2], 10) : 0;
+
+  return {
+    grupo: 0,
+    num: Number.isNaN(num) ? Number.MAX_SAFE_INTEGER : num,
+    hasSlash,
+    sub: Number.isNaN(sub) ? 0 : sub,
+    norm,
+  };
+}
+
+/**
+ * Compara dos códigos de filtro ordenando numéricamente los códigos FHL
+ * (ej. FHL-0009 < FHL-161 < FHL-161/2 < FHL-206 < FHL-304 < FHL-506 < FHL-1003/2 < FHL-1005)
+ * y dejando ítems manuales o accesorios al final en orden alfanumérico natural.
+ */
+export function compararCodigoFiltro(codigoA: string, codigoB: string): number {
+  const a = parsearCodigoFiltro(codigoA);
+  const b = parsearCodigoFiltro(codigoB);
+
+  if (a.grupo !== b.grupo) {
+    return a.grupo - b.grupo;
+  }
+
+  if (a.grupo === 0) {
+    if (a.num !== b.num) {
+      return a.num - b.num;
+    }
+    if (a.hasSlash !== b.hasSlash) {
+      return a.hasSlash - b.hasSlash;
+    }
+    if (a.sub !== b.sub) {
+      return a.sub - b.sub;
+    }
+  }
+
+  return a.norm.localeCompare(b.norm, 'es', { numeric: true, sensitivity: 'base' });
+}
+
+/**
+ * Devuelve una nueva copia de los ítems ordenados por código de filtro numérico ascendente.
+ */
+export function ordenarItemsPorCodigoFiltro<T extends { codigo_fhl: string }>(
+  items: readonly T[]
+): T[] {
+  return [...items].sort((a, b) => compararCodigoFiltro(a.codigo_fhl, b.codigo_fhl));
+}
+
+/**
+ * Indica si un código corresponde a un filtro estándar con prefijo FHL seguido de dígitos.
+ */
+export function esCodigoFiltroFHL(codigo: string): boolean {
+  return /^FHL[-\s]?\d+/i.test((codigo || '').trim());
+}

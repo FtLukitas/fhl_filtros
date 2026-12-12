@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { COOKIE_NAME, verificarToken } from '@/lib/auth';
 
 interface FilaFiltroInput {
   codigo_fhl: string;
@@ -17,11 +18,6 @@ interface FilaVehiculoInput {
   filtro_asociado: string;
 }
 
-interface FilaPrecioInput {
-  codigo: string;
-  precio: number;
-}
-
 interface AlertaFila {
   index: number;
   codigo: string;
@@ -30,11 +26,20 @@ interface AlertaFila {
   mensaje: string;
   sugerencia: string;
 }
+
+interface OpenRouterResponse {
+  choices?: Array<{
+    message?: {
+      content?: string;
+    };
+  }>;
+}
+
 async function llamarOpenRouterConReintentos(
   apiKey: string,
-  payload: any,
+  payload: Record<string, unknown>,
   maxReintentosGLM: number = 10
-): Promise<{ ok: boolean; data?: any; modeloUsado?: string }> {
+): Promise<{ ok: boolean; data?: OpenRouterResponse; modeloUsado?: string }> {
   // 1. Intentar hasta 10 veces con z-ai/glm-5.2:free
   for (let intento = 1; intento <= maxReintentosGLM; intento++) {
     try {
@@ -59,7 +64,7 @@ async function llamarOpenRouterConReintentos(
         await new Promise((r) => setTimeout(r, 600 + intento * 150));
         continue;
       }
-    } catch (e) {
+    } catch {
       if (intento < maxReintentosGLM) {
         await new Promise((r) => setTimeout(r, 600));
         continue;
@@ -102,10 +107,15 @@ async function llamarOpenRouterConReintentos(
 
 export async function POST(req: NextRequest) {
   try {
+    const token = req.cookies.get(COOKIE_NAME)?.value;
+    if (!(await verificarToken(token))) {
+      return NextResponse.json({ error: 'No autorizado' }, { status: 401 });
+    }
+
     const body = await req.json();
     const { tipo, filas, catalogoReferencia, temperatura = 0.0 } = body as {
       tipo: 'filtros' | 'vehiculos' | 'normalizar_precios';
-      filas: any[];
+      filas: Record<string, unknown>[];
       catalogoReferencia?: { codigo_fhl: string; equivalencias: string; precio: number }[];
       temperatura?: number;
     };
@@ -205,7 +215,7 @@ ${JSON.stringify(filas.slice(0, 150), null, 2)}`;
 
       // Respaldo heurístico si no respondió la IA
       if (itemsNormalizados.length === 0) {
-        itemsNormalizados = filas.map((f: any) => {
+        itemsNormalizados = filas.map((f) => {
           const raw = String(f.codigo || f.codigo_fhl || f.Filtro || '').trim();
           let codNorm = raw.toUpperCase();
           let fueMapeado = false;
@@ -262,9 +272,11 @@ ${JSON.stringify(filas.slice(0, 150), null, 2)}`;
     // CASO 2: AUDITORÍA DE PRODUCTOS (TABLA A O TABLA B)
     const alertasHeuristicas: AlertaFila[] = [];
     const codigosVistos = new Set<string>();
+    const filasFiltro = filas as unknown as FilaFiltroInput[];
+    const filasVehiculo = filas as unknown as FilaVehiculoInput[];
 
     if (tipo === 'filtros') {
-      (filas as FilaFiltroInput[]).forEach((f, idx) => {
+      filasFiltro.forEach((f, idx) => {
         const codigo = (f.codigo_fhl || '').trim().toUpperCase();
         const precio = Number(f.precio || 0);
         const dim = (f.dimensiones || '').trim();
@@ -351,7 +363,7 @@ ${JSON.stringify(filas.slice(0, 150), null, 2)}`;
         }
       });
     } else {
-      (filas as FilaVehiculoInput[]).forEach((v, idx) => {
+      filasVehiculo.forEach((v, idx) => {
         const marca = (v.marca || '').trim().toUpperCase();
         const modelo = (v.modelo || '').trim().toUpperCase();
         const anio = (v.año || '').trim();
@@ -389,17 +401,17 @@ ${JSON.stringify(filas.slice(0, 150), null, 2)}`;
 
     const estadisticas = tipo === 'filtros' ? {
       totalFiltros: filas.length,
-      sinPrecio: (filas as FilaFiltroInput[]).filter(f => !f.precio || f.precio <= 0).length,
-      preciosAtipicosMayor100k: (filas as FilaFiltroInput[]).filter(f => Number(f.precio || 0) > 100000).length,
-      sinDimensiones: (filas as FilaFiltroInput[]).filter(f => !f.dimensiones || f.dimensiones.trim() === '').length,
-      sinEquivalencias: (filas as FilaFiltroInput[]).filter(f => !f.equivalencias || f.equivalencias.trim() === '').length,
-      preciosPromedio: Math.round((filas as FilaFiltroInput[]).reduce((acc, f) => acc + Number(f.precio || 0), 0) / (filas.length || 1)),
-      duplicados: alertasHeuristicas.filter(a => a.tipo === 'codigo' && a.mensaje.includes('duplicado')).length,
+      sinPrecio: filasFiltro.filter((f) => !f.precio || f.precio <= 0).length,
+      preciosAtipicosMayor100k: filasFiltro.filter((f) => Number(f.precio || 0) > 100000).length,
+      sinDimensiones: filasFiltro.filter((f) => !f.dimensiones || f.dimensiones.trim() === '').length,
+      sinEquivalencias: filasFiltro.filter((f) => !f.equivalencias || f.equivalencias.trim() === '').length,
+      preciosPromedio: Math.round(filasFiltro.reduce((acc, f) => acc + Number(f.precio || 0), 0) / (filas.length || 1)),
+      duplicados: alertasHeuristicas.filter((a) => a.tipo === 'codigo' && a.mensaje.includes('duplicado')).length,
     } : {
       totalVehiculos: filas.length,
-      marcasUnicas: Array.from(new Set((filas as FilaVehiculoInput[]).map(v => (v.marca || '').trim().toUpperCase()))).filter(Boolean).length,
-      incompletos: alertasHeuristicas.filter(a => a.tipo === 'vehiculo' && a.severidad === 'alta').length,
-      aniosFueraDeRango: alertasHeuristicas.filter(a => a.mensaje.includes('fuera de rango')).length,
+      marcasUnicas: Array.from(new Set(filasVehiculo.map((v) => (v.marca || '').trim().toUpperCase()))).filter(Boolean).length,
+      incompletos: alertasHeuristicas.filter((a) => a.tipo === 'vehiculo' && a.severidad === 'alta').length,
+      aniosFueraDeRango: alertasHeuristicas.filter((a) => a.mensaje.includes('fuera de rango')).length,
     };
 
     if (apiKey) {
@@ -492,9 +504,13 @@ ${JSON.stringify(filas.slice(0, 25), null, 2)}`;
         recomendaciones: recomendacionesFinales
       }
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Error en API Auditoría Excel:', error);
-    return NextResponse.json({ error: error.message || 'Error interno del servidor' }, { status: 500 });
+    const msg =
+      error instanceof Error && error.message
+        ? error.message
+        : 'Error interno del servidor';
+    return NextResponse.json({ error: msg }, { status: 500 });
   }
 }
 
